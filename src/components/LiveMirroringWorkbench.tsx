@@ -1,24 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Tv,
-  MonitorUp,
-  Play,
-  Square,
-  RefreshCw,
-  Volume2,
-  AlertTriangle,
-  Loader2,
-  Copy,
-  Check,
-  Radio
-} from 'lucide-react';
+import { AlertTriangle, ChevronRight, Loader2, MonitorUp, Square, Tv } from 'lucide-react';
 import { QUALITY_PRESETS, effectiveFps, type CastSettings } from '../utils/castSettings';
 import { openAppAudioTrack, type AppAudioTrack } from '../utils/appAudio';
 import { CapturePicker } from './CapturePicker';
+import { ConnectGuide } from './ConnectGuide';
+import { ConnectionLog } from './ConnectionLog';
+import { LiveStatus, TechnicalDetails, type LiveStreamStats } from './LiveStatus';
+import { TvList } from './TvList';
+import { Switch, plainButton, primaryButton } from './ui';
+import { rememberLastTv } from '../utils/lastTv';
 import type { CaptureChoice, CaptureSource } from '../shared/protocol';
-import type { LiveReceiver, TvStatsReport } from '../shared/protocol';
+import type { LiveReceiver, PacketLogItem, TvStatsReport } from '../shared/protocol';
 import type { SignalingClient } from '../utils/signalingClient';
-import { createSenderStatsSampler, estimateGlassToGlassMs, type SenderStatsSample } from '../utils/rtcStats';
+import { createSenderStatsSampler, estimateGlassToGlassMs } from '../utils/rtcStats';
 import {
   createDecodeLoadController,
   fitScale,
@@ -29,23 +23,19 @@ import {
   addOrQueueIceCandidate,
   codecTryOrder,
   flushQueuedIceCandidates,
+  planCodecs,
   preferVideoCodec,
   type VideoCodecName
 } from '../utils/peer';
-
-export type { LiveReceiver, PacketLogItem } from '../shared/protocol';
-
-export interface LiveStreamStats {
-  sender: SenderStatsSample;
-  tv: TvStatsReport | null;
-  estimatedDelayMs: number | null;
-}
 
 type CastSource = 'screen' | 'pattern';
 type CastPhase = 'idle' | 'capturing' | 'connecting' | 'live';
 
 /** Give up if the TV hasn't connected within this time. */
 const CONNECT_TIMEOUT_MS = 15000;
+/** A cast that was live keeps trying to reconnect for this long after losing the TV. */
+const RECONNECT_WINDOW_MS = 60_000;
+const RECONNECT_RETRY_MS = 1500;
 /** When the TV is this far behind, reconnect (dropping its queue) instead of only shrinking. */
 const BACKLOG_RESTART_MS = 1000;
 
@@ -63,7 +53,8 @@ interface CastSession {
   videoSender: RTCRtpSender;
   pendingIce: RTCIceCandidateInit[];
   timers: number[];
-  audioCtx: AudioContext | null;
+  /** Its connection was closed to be replaced by a new one: ignore anything still arriving for it. */
+  closed: boolean;
   /** The video codec offered first (the one the TV is expected to use). */
   codec: VideoCodecName;
   /** Highest frame rate the TV can show. */
@@ -73,6 +64,8 @@ interface CastSession {
   sourceHeight: number;
   /** scaleResolutionDownBy that fits the capture into the TV's 1920x1080 picture. */
   fit: number;
+  /** Frame rate asked for in the settings, within what the TV shows. */
+  targetFps: number;
   /** Extra downscale and frame-rate cap while the TV can't decode fast enough. */
   extraScale: number;
   fpsCap: number;
@@ -81,18 +74,25 @@ interface CastSession {
   lastTvStats: TvStatsReport | null;
 }
 
+/** The running screen (or test pattern) capture; it outlives reconnects to the TV. */
+interface Capture {
+  stream: MediaStream;
+  audioCtx: AudioContext | null;
+  /** "This app only" sound. */
+  appAudio: AppAudioTrack | null;
+}
+
 /** What a reconnect needs to start a new peer connection for the same capture. */
 interface PeerTarget {
   receiverId: string;
   receiverName: string;
   tvMaxFps: number;
   stream: MediaStream;
-  audioCtx: AudioContext | null;
   codec: VideoCodecName;
   /** Codecs this TV couldn't decode; left out of the offer. */
   failures: string[];
   /** Size / frame-rate limits to keep when reconnecting with the same codec. */
-  load?: { extraScale: number; fpsCap: number; decodeLoad: (sample: DecodeLoadSample) => DecodeLoadDecision };
+  load?: Pick<CastSession, 'extraScale' | 'fpsCap' | 'targetFps' | 'decodeLoad'>;
 }
 
 // Codecs a TV couldn't decode, remembered per TV name so the next cast starts with one that works.
@@ -145,9 +145,24 @@ async function frameSize(track: MediaStreamTrack): Promise<{ width: number; heig
   return { width: reported.width ?? 1920, height: reported.height ?? 1080 };
 }
 
-/** "MediaFoundationVideoEncodeAccelerator (NVIDIA H.264 Encoder MFT)" -> "NVIDIA H.264 Encoder MFT". */
-const encoderName = (encoder: string | null): string =>
-  encoder ? (/\(([^)]+)\)\s*$/.exec(encoder)?.[1] ?? encoder) : 'name hidden by browser';
+/** Changes a running capture's frame rate (Chromium can also raise it again). */
+function setCaptureFps(track: MediaStreamTrack, fps: number): void {
+  track.applyConstraints({ frameRate: { ideal: fps, max: fps } }).catch(() => {
+    // The encoder's own limit still applies.
+  });
+}
+
+const reconnectingNotice = (session: CastSession) => `Lost the connection to ${session.receiverName}. Reconnecting…`;
+
+/** Tells the viewer when the picture isn't sent at full size or speed, and why. */
+function describeSize(session: CastSession, sent: { width: number; height: number; fps: number }): string {
+  if (session.extraScale > 1 || session.fpsCap < session.targetFps) {
+    return `Sending ${sent.width}x${sent.height} at ${sent.fps} fps so the TV keeps up.`;
+  }
+  return session.fit > 1
+    ? `Sending ${sent.width}x${sent.height} (your ${session.sourceWidth}x${session.sourceHeight} screen, sized for the TV).`
+    : '';
+}
 
 function createAudioMeter(ctx: AudioContext, track: MediaStreamTrack): AudioMeter {
   const source = ctx.createMediaStreamSource(new MediaStream([track]));
@@ -173,22 +188,17 @@ function meterLevel(analyser: AnalyserNode, buffer: Float32Array<ArrayBuffer>): 
   return Math.max(0, Math.min(100, Math.round(((db + 60) / 60) * 100)));
 }
 
-const show = (value: number | string | null | undefined, unit = ''): string =>
-  value === null || value === undefined ? '—' : `${value}${unit}`;
-
 interface LiveMirroringWorkbenchProps {
   params: CastSettings;
   onUpdateParams: (updater: (prev: CastSettings) => CastSettings) => void;
   receivers: LiveReceiver[];
   selectedReceiverId: string;
   onSelectReceiver: (id: string) => void;
-  onRefreshReceivers: () => Promise<void>;
   signaling: SignalingClient | null;
   signalingConnected: boolean;
-  tvUrl: string | null;
-  onLiveStats: (stats: LiveStreamStats | null) => void;
-  isStreaming: boolean;
-  setIsStreaming: (val: boolean) => void;
+  /** http://<this PC's address>:3000, or null when it has no network. */
+  lanUrl: string | null;
+  logEntries: PacketLogItem[];
 }
 
 export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
@@ -197,13 +207,10 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
   receivers,
   selectedReceiverId,
   onSelectReceiver,
-  onRefreshReceivers,
   signaling,
   signalingConnected,
-  tvUrl,
-  onLiveStats,
-  isStreaming,
-  setIsStreaming
+  lanUrl,
+  logEntries
 }) => {
   const senderCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -217,12 +224,11 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
   const [castReceiverId, setCastReceiverId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [audioLevels, setAudioLevels] = useState({ left: 0, right: 0 });
-  const [senderStats, setSenderStats] = useState<SenderStatsSample | null>(null);
-  const [tvStats, setTvStats] = useState<TvStatsReport | null>(null);
-  const [copied, setCopied] = useState(false);
+  /** Measured on both ends, about once a second while live. */
+  const [liveStats, setLiveStats] = useState<LiveStreamStats | null>(null);
+  const [isStreaming, setIsStreaming] = useState(false);
   /** Informational message, e.g. "switched to VP8". */
   const [notice, setNotice] = useState('');
-  const [activeCodec, setActiveCodec] = useState<VideoCodecName | null>(null);
   /** Bumped when remembered codec failures change, to re-read them. */
   const [failuresVersion, setFailuresVersion] = useState(0);
   /** What the encoder is sized to and why, e.g. "Sending 1920x804 to fit the TV". */
@@ -232,12 +238,19 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
   useEffect(() => {
     paramsRef.current = params;
   }, [params]);
-  /** What the encoder is set to right now (shown in the header). */
-  const [sending, setSending] = useState<{ width: number; height: number; fps: number } | null>(null);
   /** The PC app's screen/window picker, open while non-null. */
   const [pickerSources, setPickerSources] = useState<CaptureSource[] | null>(null);
-  /** "This app only" sound for the running cast. */
-  const appAudioRef = useRef<AppAudioTrack | null>(null);
+  const captureRef = useRef<Capture | null>(null);
+  /** Bumped by every start and stop, so a start still waiting for something knows it was cancelled. */
+  const castTokenRef = useRef(0);
+  /** The same for each connection attempt within a cast. */
+  const peerTokenRef = useRef(0);
+  /** This cast has reached the TV at least once, so losing it means reconnecting, not giving up. */
+  const wasLiveRef = useRef(false);
+  /** Our server id when this cast's last offer was sent; null until the first one. */
+  const offeredAsRef = useRef<string | null>(null);
+  /** Set while reconnecting to a TV that was lost. */
+  const recoveryRef = useRef<{ deadline: number; timer: number | null } | null>(null);
 
   useEffect(() => {
     signalingRef.current = signaling;
@@ -278,18 +291,36 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       } catch (err) {
         console.warn('Uv Link: could not update encoder settings', err);
       }
-      if (sessionRef.current === session) setSending({ width: encoding.width, height: encoding.height, fps: encoding.fps });
       return encoding;
     },
     [encodingFor]
   );
 
-  // Re-apply the bitrate / fps / resolution caps whenever the ABR decision changes mid-cast.
+  /** Follows the frame-rate setting (capture, encoder limit and what "fast enough" means for the TV). */
+  const retarget = useCallback((session: CastSession) => {
+    const fps = effectiveFps(paramsRef.current, session.tvMaxFps);
+    if (fps === session.targetFps) return;
+    session.targetFps = fps;
+    session.fpsCap = fps;
+    session.decodeLoad = createDecodeLoadController({
+      targetFps: fps,
+      fittedWidth: Math.round(session.sourceWidth / session.fit),
+      initialExtraScale: session.extraScale
+    });
+    const [track] = session.stream.getVideoTracks();
+    if (track) setCaptureFps(track, fps);
+  }, []);
+
+  // Apply changed settings to the running cast (a new format applies to the next one).
   useEffect(() => {
     const session = sessionRef.current;
     if (!session || !isStreaming) return;
-    void applyEncoding(session);
+    retarget(session);
+    void applyEncoding(session).then((applied) => {
+      if (sessionRef.current === session) setSizeNote(describeSize(session, applied));
+    });
   }, [
+    retarget,
     applyEncoding,
     isStreaming,
     params.degradationPreference,
@@ -297,9 +328,23 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
     params.quality
   ]);
 
-  // Test pattern: a running clock (photograph PC + TV together to measure real
+  // Sound level of the running cast.
+  useEffect(() => {
+    if (phase === 'idle') {
+      setAudioLevels({ left: 0, right: 0 });
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const meter = meterRef.current;
+      if (meter) setAudioLevels({ left: meterLevel(meter.left, meter.buffer), right: meterLevel(meter.right, meter.buffer) });
+    }, 80);
+    return () => window.clearInterval(timer);
+  }, [phase]);
+
+  // Test picture: a running clock (photograph PC + TV together to measure real
   // glass-to-glass delay), a frame counter, and a sweep bar to judge smoothness.
   useEffect(() => {
+    if (activeSource !== 'pattern') return;
     const canvas = senderCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -353,24 +398,16 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       ctx.fillStyle = '#94a3b8';
       ctx.fillText('Photograph both screens: the clock difference is your real delay.', 24, h - 24);
 
-      const meter = meterRef.current;
-      if (frameCount % 4 === 0) {
-        setAudioLevels(
-          meter
-            ? { left: meterLevel(meter.left, meter.buffer), right: meterLevel(meter.right, meter.buffer) }
-            : { left: 0, right: 0 }
-        );
-      }
-
       rafId = requestAnimationFrame(renderFrame);
     };
 
     rafId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [activeSource]);
 
   /** Closes a session's peer connection and timers; the capture keeps running. */
   const closePeer = useCallback((session: CastSession) => {
+    session.closed = true;
     session.timers.forEach((t) => window.clearTimeout(t));
     session.timers = [];
     session.pc.onicecandidate = null;
@@ -380,20 +417,28 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
 
   /** Releases everything the current cast holds. Safe to call when nothing is running. */
   const releaseSession = useCallback((notifyTv: boolean) => {
+    // Cancels a start or reconnect that is still waiting for something.
+    castTokenRef.current += 1;
+    peerTokenRef.current += 1;
+    if (recoveryRef.current?.timer != null) window.clearTimeout(recoveryRef.current.timer);
+    recoveryRef.current = null;
+    wasLiveRef.current = false;
+    offeredAsRef.current = null;
     const session = sessionRef.current;
+    const capture = captureRef.current;
     sessionRef.current = null;
+    captureRef.current = null;
     meterRef.current = null;
     tvStatsRef.current = null;
-    if (!session) return;
-    closePeer(session);
-    session.stream.getTracks().forEach((track) => {
+    if (session) closePeer(session);
+    // Released even when no connection exists yet (Stop pressed right after starting).
+    capture?.stream.getTracks().forEach((track) => {
       track.onended = null;
       track.stop();
     });
-    session.audioCtx?.close().catch(() => {});
-    appAudioRef.current?.close();
-    appAudioRef.current = null;
-    if (notifyTv) signalingRef.current?.send({ type: 'webrtc:stop', to: session.receiverId });
+    capture?.audioCtx?.close().catch(() => {});
+    capture?.appAudio?.close();
+    if (session && notifyTv) signalingRef.current?.send({ type: 'webrtc:stop', to: session.receiverId });
   }, [closePeer]);
 
   const endCast = useCallback(
@@ -403,16 +448,13 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       setPhase('idle');
       setActiveSource(null);
       setCastReceiverId(null);
-      setSenderStats(null);
-      setTvStats(null);
-      setActiveCodec(null);
+      setLiveStats(null);
       setIsStreaming(false);
-      onLiveStats(null);
       setError(errorMessage);
       setNotice('');
       setSizeNote('');
     },
-    [releaseSession, setIsStreaming, onLiveStats]
+    [releaseSession]
   );
 
   // Stop casting if this component goes away (page navigation, hot reload).
@@ -424,12 +466,23 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
     return signaling.subscribe((msg) => {
       const session = sessionRef.current;
       if (!session) return;
-      if (msg.type === 'webrtc:answer' && msg.from === session.receiverId) {
+      if (msg.type === 'webrtc:ended' && msg.receiverId === session.receiverId) {
+        if (msg.tvOffline) connectionLostRef.current(session, msg.reason);
+        else endCast(false, msg.reason);
+      } else if (msg.type === 'webrtc:resend' && msg.receiverId === session.receiverId) {
+        // The TV is back but its page had restarted.
+        reconnectNowRef.current(session);
+      } else if (msg.type === 'welcome') {
+        // Our own link to the server dropped, and it ended the cast on the TV.
+        reconnectNowRef.current(session);
+      } else if (session.closed) {
+        // Late messages for a connection that is being replaced.
+      } else if (msg.type === 'webrtc:answer' && msg.from === session.receiverId) {
         session.pc
           .setRemoteDescription({ type: 'answer', sdp: msg.sdp })
           .then(() => flushQueuedIceCandidates(session.pc, session.pendingIce))
           .catch((err) => {
-            if (sessionRef.current === session) endCast(true, `The TV sent an answer this browser could not use: ${err.message}`);
+            if (sessionRef.current === session && !session.closed) endCast(true, `The TV sent an answer this browser could not use: ${err.message}`);
           });
       } else if (msg.type === 'webrtc:ice' && msg.from === session.receiverId) {
         void addOrQueueIceCandidate(session.pc, session.pendingIce, msg.candidate);
@@ -438,8 +491,6 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       } else if (msg.type === 'tv:decode-stalled' && msg.from === session.receiverId) {
         tvStatsRef.current = msg.stats;
         switchCodecRef.current(session, msg.codec);
-      } else if (msg.type === 'webrtc:ended' && msg.receiverId === session.receiverId) {
-        endCast(false, msg.reason);
       }
     });
   }, [signaling, endCast]);
@@ -481,14 +532,16 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
     const signalingClient = signalingRef.current;
     const target = receivers.find((r) => r.id === selectedReceiverId);
     if (!signalingClient || !signalingConnected) {
-      setError('Not connected to the Uv Link server. Make sure "npm run dev" is still running.');
+      setError("Uv Link isn't responding yet. Try again in a moment.");
       return;
     }
     if (!target) {
-      setError(tvUrl ? `No TV is connected yet. On your TV's browser, open ${tvUrl}` : 'No TV is connected yet.');
+      setError('That TV is no longer connected. Choose another one.');
       return;
     }
-    if (sessionRef.current) endCast(true);
+    if (sessionRef.current || captureRef.current) endCast(true);
+    const castToken = ++castTokenRef.current;
+    const cancelled = () => castToken !== castTokenRef.current;
 
     const p = paramsRef.current;
     const castFps = effectiveFps(p, target.maxFps);
@@ -513,9 +566,15 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
           audio: systemSound ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false
         });
       } catch (err) {
+        if (cancelled()) return;
         setPhase('idle');
-        const cancelled = err instanceof DOMException && err.name === 'NotAllowedError';
-        setError(cancelled ? 'Screen sharing was cancelled.' : `Could not capture the screen: ${(err as Error).message}`);
+        const declined = err instanceof DOMException && err.name === 'NotAllowedError';
+        setError(declined ? 'Screen sharing was cancelled.' : `Could not capture the screen: ${(err as Error).message}`);
+        return;
+      }
+      if (cancelled()) {
+        // Stop was pressed while choosing what to share.
+        stream.getTracks().forEach((t) => t.stop());
         return;
       }
     } else {
@@ -524,7 +583,8 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
         setPhase('idle');
         return;
       }
-      stream = canvas.captureStream(castFps);
+      // Every drawn frame; the encoder limits the rate, so changing it works during the cast.
+      stream = canvas.captureStream();
       if (p.audio.enabled) {
         // Quiet 440 Hz tone so you can confirm sound reaches the TV.
         audioCtx = new AudioContext({ sampleRate: 48000 });
@@ -541,39 +601,50 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       }
     }
 
+    const capture: Capture = { stream, audioCtx, appAudio: null };
+    captureRef.current = capture;
     const [videoTrack] = stream.getVideoTracks();
     if (!videoTrack) {
-      stream.getTracks().forEach((t) => t.stop());
-      audioCtx?.close().catch(() => {});
-      setPhase('idle');
-      setError('The selected source has no video.');
+      endCast(false, 'The selected source has no video.');
       return;
     }
     videoTrack.contentHint = 'motion';
     if (choice?.audio === 'app') {
       // Only the chosen window's program: its sound comes from the PC app's helper.
       try {
-        appAudioRef.current = await openAppAudioTrack();
-        stream.addTrack(appAudioRef.current.track);
+        const appAudio = await openAppAudioTrack();
+        if (cancelled()) {
+          appAudio.close();
+          return;
+        }
+        capture.appAudio = appAudio;
+        stream.addTrack(appAudio.track);
       } catch (err) {
+        if (cancelled()) return;
         setError(`Casting without sound: couldn't capture that app's sound (${err instanceof Error ? err.message : String(err)}).`);
       }
     }
     const [audioTrack] = stream.getAudioTracks();
     if (audioTrack) {
+      // Films, music and games, not a voice call.
+      audioTrack.contentHint = 'music';
       audioCtx = audioCtx ?? new AudioContext();
+      capture.audioCtx = audioCtx;
       audioCtx.resume().catch(() => {});
       meterRef.current = createAudioMeter(audioCtx, audioTrack);
     }
     // The browser's own "Stop sharing" button ends the track.
     videoTrack.onended = () => {
-      if (sessionRef.current?.stream === stream) endCast(true);
+      if (captureRef.current === capture) endCast(true);
     };
 
     // Start with a codec this TV can decode: skip ones that froze on it before.
-    const failures = readCodecFailures(target.name);
-    const order = codecTryOrder(preferredCodec(p), failures);
-    const codec = order[0] ?? preferredCodec(p);
+    const plan = planCodecs(preferredCodec(p), readCodecFailures(target.name));
+    if (plan.startOver) {
+      writeCodecFailures(target.name, []);
+      setFailuresVersion((v) => v + 1);
+    }
+    const { codec, exclude: failures } = plan;
     setNotice(
       failures.length
         ? `Sending ${codecLabel(codec)}: ${failures.map(codecLabel).join(' and ')} froze on ${target.name} before.`
@@ -592,7 +663,6 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       receiverName: target.name,
       tvMaxFps: target.maxFps,
       stream,
-      audioCtx,
       codec,
       failures
     });
@@ -608,6 +678,7 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       endCast(false, 'Not connected to the Uv Link server.');
       return;
     }
+    const peerToken = ++peerTokenRef.current;
     const p = paramsRef.current;
     const { stream } = target;
     const [videoTrack] = stream.getVideoTracks();
@@ -626,10 +697,11 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
 
     // Never send more pixels than the TV shows; an ultrawide 3440x1440 becomes 1920x804.
     const { width: sourceWidth, height: sourceHeight } = await frameSize(videoTrack);
-    if (videoTrack.readyState === 'ended') {
-      pc.close(); // the cast was stopped meanwhile
+    if (peerToken !== peerTokenRef.current || videoTrack.readyState === 'ended') {
+      pc.close(); // stopped, or replaced by a newer attempt, meanwhile
       return;
     }
+    const targetFps = target.load?.targetFps ?? effectiveFps(p, target.tvMaxFps);
     const fit = fitScale(sourceWidth, sourceHeight);
     const session: CastSession = {
       pc,
@@ -639,31 +711,28 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       videoSender: videoTransceiver.sender,
       pendingIce: [],
       timers: [],
-      audioCtx: target.audioCtx,
+      closed: false,
       codec: target.codec,
       sourceWidth,
       sourceHeight,
       fit,
       tvMaxFps: target.tvMaxFps,
       extraScale: target.load?.extraScale ?? 1,
-      fpsCap: target.load?.fpsCap ?? effectiveFps(p, target.tvMaxFps),
+      targetFps,
+      fpsCap: target.load?.fpsCap ?? targetFps,
       decodeLoad:
         target.load?.decodeLoad ??
-        createDecodeLoadController({ targetFps: effectiveFps(p, target.tvMaxFps), fittedWidth: Math.round(sourceWidth / fit) }),
+        createDecodeLoadController({ targetFps, fittedWidth: Math.round(sourceWidth / fit) }),
       lastTvStats: null
     };
     sessionRef.current = session;
-    setActiveCodec(target.codec);
 
+    // The frame rate setting may have changed while this was waiting.
+    retarget(session);
     const initial = await applyEncoding(session);
-    const holdingBack = session.extraScale > 1 || session.fpsCap < p.targetFps;
-    setSizeNote(
-      holdingBack
-        ? `Sending ${initial.width}x${initial.height} at ${initial.fps} fps so the TV keeps up.`
-        : fit > 1
-          ? `Sending ${initial.width}x${initial.height} (your ${sourceWidth}x${sourceHeight} screen, sized for the TV).`
-          : ''
-    );
+    const replaced = () => sessionRef.current !== session || session.closed;
+    if (replaced()) return;
+    setSizeNote(describeSize(session, initial));
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
@@ -671,12 +740,22 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       }
     };
     pc.onconnectionstatechange = () => {
-      if (sessionRef.current !== session) return;
+      if (replaced()) return;
       const state = pc.connectionState;
-      if (state === 'connected') setPhase('live');
-      else if (state === 'disconnected') setPhase('connecting');
-      else if (state === 'failed') {
-        endCast(true, 'Lost the connection to the TV. Check that the PC and TV are on the same Wi-Fi network.');
+      if (state === 'connected') {
+        wasLiveRef.current = true;
+        rememberLastTv(session.receiverId);
+        if (recoveryRef.current?.timer != null) window.clearTimeout(recoveryRef.current.timer);
+        recoveryRef.current = null;
+        // Keep other notices, such as a format switch.
+        setNotice((notice) => (notice === reconnectingNotice(session) ? '' : notice));
+        setPhase('live');
+      } else if (state === 'disconnected') {
+        // Often a short Wi-Fi drop that heals by itself; 'failed' follows if it doesn't.
+        setPhase('connecting');
+        setNotice(reconnectingNotice(session));
+      } else if (state === 'failed') {
+        connectionLostRef.current(session, 'Lost the connection to the TV. Check that the PC and TV are on the same Wi-Fi network.');
       }
     };
     setPhase('connecting');
@@ -685,18 +764,28 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
     } catch (err) {
-      endCast(false, `Could not prepare the stream: ${(err as Error).message}`);
+      if (!replaced()) endCast(false, `Could not prepare the stream: ${(err as Error).message}`);
       return;
     }
-    if (sessionRef.current !== session) return;
+    if (replaced()) return;
     // A new offer to the same TV replaces its previous connection (used when switching codec).
-    signalingClient.send({ type: 'webrtc:offer', to: target.receiverId, sdp: pc.localDescription?.sdp ?? '' });
+    const offered = signalingClient.send({
+      type: 'webrtc:offer',
+      to: target.receiverId,
+      sdp: pc.localDescription?.sdp ?? '',
+      resume: offeredAsRef.current ?? undefined
+    });
+    if (!offered) {
+      connectionLostRef.current(session, 'Not connected to the Uv Link server.');
+      return;
+    }
+    offeredAsRef.current = signalingClient.clientId;
 
     session.timers.push(
       window.setTimeout(() => {
-        if (sessionRef.current !== session || pc.connectionState === 'connected') return;
-        endCast(
-          true,
+        if (replaced() || pc.connectionState === 'connected') return;
+        connectionLostRef.current(
+          session,
           pc.remoteDescription
             ? 'The TV answered but no network path was found. Both devices must be on the same network (guest Wi-Fi and "AP isolation" block this).'
             : 'The TV did not respond. Is the TV page still open?'
@@ -706,12 +795,13 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
 
     const sample = createSenderStatsSampler();
     const statsTimer = window.setInterval(async () => {
-      if (sessionRef.current !== session) {
+      if (replaced()) {
         window.clearInterval(statsTimer);
         return;
       }
       try {
         const senderSample = sample(await pc.getStats());
+        if (replaced()) return;
         const tv = tvStatsRef.current;
         // Keep the picture small enough for the TV to decode every frame in time.
         if (tv && tv !== session.lastTvStats) {
@@ -740,9 +830,7 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
             }
           }
         }
-        setSenderStats(senderSample);
-        setTvStats(tv);
-        onLiveStats({ sender: senderSample, tv, estimatedDelayMs: estimateGlassToGlassMs(senderSample, tv) });
+        setLiveStats({ sender: senderSample, tv, estimatedDelayMs: estimateGlassToGlassMs(senderSample, tv) });
       } catch {
         // Connection closed between ticks; the next tick clears this timer.
       }
@@ -756,7 +844,7 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
    * the next codec, keeping the same screen capture.
    */
   const switchCodec = (session: CastSession, reportedCodec: string | null, how = '') => {
-    if (sessionRef.current !== session) return;
+    if (sessionRef.current !== session || session.closed) return;
     const failed = (reportedCodec ?? session.codec).toUpperCase();
     const couldnt = `couldn't decode ${codecLabel(failed)}${how ? ` ${how}` : ''}`;
     const failures = Array.from(new Set([...readCodecFailures(session.receiverName), failed]));
@@ -773,13 +861,12 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
     setNotice(`${session.receiverName} ${couldnt}, so Uv Link switched to ${codecLabel(next)}.`);
     closePeer(session);
     tvStatsRef.current = null;
-    setTvStats(null);
+    setLiveStats(null);
     void connectPeer({
       receiverId: session.receiverId,
       receiverName: session.receiverName,
       tvMaxFps: session.tvMaxFps,
       stream: session.stream,
-      audioCtx: session.audioCtx,
       codec: next,
       failures
     });
@@ -787,7 +874,10 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
   const switchCodecRef = useRef(switchCodec);
   switchCodecRef.current = switchCodec;
 
-  /** Same codec, smaller picture, fresh connection: drops the frames the TV had queued up. */
+  /**
+   * Same capture, codec and size over a fresh connection: drops the frames a slow TV had queued up,
+   * and reconnects after the TV was lost.
+   */
   const restartPeer = (session: CastSession) => {
     if (sessionRef.current !== session) return;
     closePeer(session);
@@ -797,25 +887,60 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
       receiverName: session.receiverName,
       tvMaxFps: session.tvMaxFps,
       stream: session.stream,
-      audioCtx: session.audioCtx,
       codec: session.codec,
       failures: readCodecFailures(session.receiverName),
-      load: { extraScale: session.extraScale, fpsCap: session.fpsCap, decodeLoad: session.decodeLoad }
+      load: {
+        extraScale: session.extraScale,
+        fpsCap: session.fpsCap,
+        targetFps: session.targetFps,
+        decodeLoad: session.decodeLoad
+      }
     });
   };
   const restartPeerRef = useRef(restartPeer);
   restartPeerRef.current = restartPeer;
 
-  const copyTvUrl = () => {
-    if (!tvUrl) return;
-    navigator.clipboard
-      ?.writeText(tvUrl)
-      .then(() => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1800);
-      })
-      .catch(() => {});
+  /** Starts (or continues) the reconnecting period; null once it has run out. */
+  const startRecovery = (session: CastSession) => {
+    const recovery = (recoveryRef.current ??= { deadline: Date.now() + RECONNECT_WINDOW_MS, timer: null });
+    if (Date.now() >= recovery.deadline) return null;
+    setPhase('connecting');
+    setNotice(reconnectingNotice(session));
+    return recovery;
   };
+
+  /**
+   * The TV can't be reached. A first connection gives up with `message`; a cast that was live keeps
+   * its screen capture and tries again until the TV is back or time runs out.
+   */
+  const connectionLost = (session: CastSession, message: string) => {
+    if (sessionRef.current !== session) return;
+    const recovery = wasLiveRef.current ? startRecovery(session) : null;
+    if (!recovery) {
+      endCast(true, message);
+      return;
+    }
+    closePeer(session);
+    recovery.timer ??= window.setTimeout(() => {
+      recovery.timer = null;
+      restartPeerRef.current(session);
+    }, RECONNECT_RETRY_MS);
+  };
+  const connectionLostRef = useRef(connectionLost);
+  connectionLostRef.current = connectionLost;
+
+  /** The TV (or our own server link) just came back: don't wait for the next retry. */
+  const reconnectNow = (session: CastSession) => {
+    if (sessionRef.current !== session) return;
+    const recovery = startRecovery(session);
+    if (recovery && recovery.timer !== null) {
+      window.clearTimeout(recovery.timer);
+      recovery.timer = null;
+    }
+    restartPeerRef.current(session);
+  };
+  const reconnectNowRef = useRef(reconnectNow);
+  reconnectNowRef.current = reconnectNow;
 
   const selectedReceiver = receivers.find((r) => r.id === selectedReceiverId) ?? null;
   const castReceiver = receivers.find((r) => r.id === castReceiverId) ?? selectedReceiver;
@@ -823,17 +948,13 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
   // Re-read whenever a failure is recorded or cleared (failuresVersion) or the TV changes.
   const rememberedFailures = selectedReceiver && failuresVersion >= 0 ? readCodecFailures(selectedReceiver.name) : [];
 
+  const tvName = castReceiver?.name ?? 'the TV';
   const statusLabel =
-    phase === 'live'
-      ? `Live on ${castReceiver?.name ?? 'TV'}`
-      : phase === 'connecting'
-        ? 'Connecting…'
-        : phase === 'capturing'
-          ? 'Choose what to share…'
-          : 'Standby';
+    phase === 'live' ? `Live on ${tvName}` : phase === 'connecting' ? `Connecting to ${tvName}…` : phase === 'capturing' ? 'Choose what to share…' : '';
+  const showGuide = !busy && receivers.length === 0;
 
   return (
-    <section aria-label="Uv Link Sender and TV Receiver" className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+    <div className="grid gap-6 min-[860px]:grid-cols-[minmax(0,1fr)_20rem] xl:grid-cols-[minmax(0,1fr)_22rem] items-start">
       {pickerSources && (
         <CapturePicker
           sources={pickerSources}
@@ -842,377 +963,181 @@ export const LiveMirroringWorkbench: React.FC<LiveMirroringWorkbenchProps> = ({
           onCancel={() => setPickerSources(null)}
         />
       )}
-      {/* Left: sender controls */}
-      <div className="lg:col-span-5 border border-slate-800/90 bg-slate-900/50 rounded-lg p-6 flex flex-col justify-between">
-        <div>
-          <div className="flex items-center justify-between gap-2 pb-4 mb-4 border-b border-slate-800/80">
-            <div>
-              <h3 className="text-sm font-semibold text-white">Sender (this PC)</h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                {activeSource === 'screen'
-                  ? 'Sharing your screen'
-                  : activeSource === 'pattern'
-                    ? 'Sending the test pattern'
-                    : 'Ready to cast'}
-              </p>
+      {/* The test picture is drawn here and sent like any other capture. */}
+      <canvas ref={senderCanvasRef} width={960} height={540} data-testid="sender-capture-canvas" className="hidden" />
+
+      <div className="grid gap-6 min-w-0">
+        {/* The stage: what the TV is showing, or how to get there */}
+        <section
+          aria-label="Picture on the TV"
+          className={`relative rounded-2xl border overflow-hidden flex items-center justify-center transition-shadow duration-500 ${
+            showGuide ? 'bg-surface' : 'aspect-video bg-black'
+          } ${phase === 'live' ? 'border-live/50 shadow-[0_0_48px_-24px_var(--color-live)]' : 'border-line'}`}
+        >
+          <video
+            ref={previewVideoRef}
+            playsInline
+            muted
+            data-testid="outgoing-preview-video"
+            className={`absolute inset-0 w-full h-full object-contain ${busy ? '' : 'invisible'}`}
+          />
+
+          {showGuide ? (
+            <div className="relative w-full p-6 xl:p-10">
+              <h2 className="text-2xl font-semibold mb-2">Connect your TV</h2>
+              <p className="text-sm text-muted mb-8">You only do this once. The TV must be on the same Wi-Fi as this PC.</p>
+              <ConnectGuide lanUrl={lanUrl} />
             </div>
-            <span className="text-xs font-mono text-slate-400 tabular-nums whitespace-nowrap">
-              {sending ? `${sending.fps} fps` : `${effectiveFps(params, selectedReceiver?.maxFps)} fps`} ·{' '}
-              {codecLabel(activeCodec ?? preferredCodec(params))}
-            </span>
-          </div>
-
-          <div className="relative rounded-md overflow-hidden border border-slate-800 bg-slate-950 aspect-video mb-5">
-            <canvas
-              ref={senderCanvasRef}
-              width={960}
-              height={540}
-              data-testid="sender-capture-canvas"
-              className="w-full h-full object-cover"
-            />
-          </div>
-
-          {/* Target TV */}
-          <div className="mb-4">
-            <div className="flex items-center justify-between gap-2 mb-1.5">
-              <label htmlFor="receiver-select" className="text-xs font-medium text-slate-300 whitespace-nowrap">
-                Target TV ({receivers.length} online)
-              </label>
-              <button
-                type="button"
-                onClick={() => void onRefreshReceivers()}
-                className="px-2 py-1 text-xs text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 rounded flex items-center gap-1 whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className="w-3 h-3" />
-                Refresh
-              </button>
-            </div>
-
-            {receivers.length > 0 ? (
-              <select
-                id="receiver-select"
-                value={selectedReceiverId}
-                disabled={busy}
-                onChange={(e) => onSelectReceiver(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 rounded-md px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-500 disabled:opacity-60"
-              >
-                {receivers.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name} — {r.device} ({r.ip})
-                    {r.status === 'streaming' && r.id !== castReceiverId ? ' · in use' : ''}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <div
-                className="w-full bg-slate-950 border border-dashed border-slate-700 rounded-md px-3 py-2.5 text-xs text-slate-400"
-                data-testid="no-receivers"
-              >
-                No TV connected yet. Open the TV link on your TV&apos;s browser and it will appear here.
-              </div>
-            )}
-          </div>
-
-          {/* Audio */}
-          <div className="flex items-center justify-between gap-4 py-2.5 px-3.5 bg-slate-950/70 border border-slate-800/80 rounded-md mb-5">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Volume2 className="w-4 h-4 text-sky-400 shrink-0" />
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-200 whitespace-nowrap">
-                  {activeSource === 'pattern' ? 'Test tone (440 Hz)' : 'System audio'}
-                </div>
-                <div className="flex items-center gap-2 mt-1" aria-hidden="true">
-                  <div className="w-20 h-1.5 bg-slate-900 rounded-xs overflow-hidden">
-                    <div
-                      className="h-full bg-sky-400 transition-transform duration-75 origin-left"
-                      style={{ transform: `scaleX(${audioLevels.left / 100})` }}
-                    />
-                  </div>
-                  <div className="w-20 h-1.5 bg-slate-900 rounded-xs overflow-hidden">
-                    <div
-                      className="h-full bg-emerald-400 transition-transform duration-75 origin-left"
-                      style={{ transform: `scaleX(${audioLevels.right / 100})` }}
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              {params.audio.enabled && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  title={
-                    params.audio.lipSyncLock
-                      ? 'Lip sync on: sound matches the picture (best for videos). The TV holds video ~40-60 ms to line up with audio.'
-                      : 'Lip sync off: lowest video delay (best for games/desktop). Sound may run slightly ahead or behind.'
-                  }
-                  onClick={() =>
-                    onUpdateParams((prev) => ({
-                      ...prev,
-                      audio: { ...prev.audio, lipSyncLock: !prev.audio.lipSyncLock }
-                    }))
-                  }
-                  data-testid="lip-sync-toggle"
-                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-60 ${
-                    params.audio.lipSyncLock
-                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
-                      : 'bg-slate-800 text-slate-300 border border-slate-700'
-                  }`}
-                >
-                  {params.audio.lipSyncLock ? 'Lip Sync' : 'Low Delay'}
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  onUpdateParams((prev) => ({
-                    ...prev,
-                    audio: { ...prev.audio, enabled: !prev.audio.enabled }
-                  }))
-                }
-                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-60 ${
-                  params.audio.enabled
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                    : 'bg-slate-800 text-slate-400'
-                }`}
-              >
-                {params.audio.enabled ? 'Audio On' : 'Muted'}
-              </button>
-            </div>
-          </div>
-
-          {error && (
-            <p
-              role="alert"
-              data-testid="cast-error"
-              className="mb-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2 flex items-start gap-2"
-            >
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span>{error}</span>
-            </p>
-          )}
-          {notice && !error && (
-            <p
-              role="status"
-              data-testid="cast-notice"
-              className="mb-4 text-xs text-sky-200 bg-sky-500/10 border border-sky-500/30 rounded-md px-3 py-2"
-            >
-              {notice}
-            </p>
-          )}
-          {!busy && rememberedFailures.length > 0 && selectedReceiver && (
-            <p className="mb-4 text-xs text-slate-400" data-testid="codec-memory">
-              {selectedReceiver.name} froze with {rememberedFailures.map(codecLabel).join(' and ')} before, so Uv Link
-              skips it.{' '}
-              <button
-                type="button"
-                onClick={() => {
-                  writeCodecFailures(selectedReceiver.name, []);
-                  setFailuresVersion((v) => v + 1);
-                }}
-                className="text-sky-400 hover:text-sky-300 underline"
-              >
-                Try {rememberedFailures.map(codecLabel).join(' and ')} again
-              </button>
-            </p>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2.5 pt-4 border-t border-slate-800/80">
-          {!busy ? (
-            <>
-              <button
-                type="button"
-                onClick={() => void castScreen()}
-                className="flex-1 px-4 py-2.5 text-xs font-semibold bg-sky-400 hover:bg-sky-300 text-slate-950 rounded-md flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-              >
-                <MonitorUp className="w-3.5 h-3.5" />
-                Cast Screen to TV
-              </button>
-              <button
-                type="button"
-                onClick={() => void startCasting('pattern')}
-                className="px-3.5 py-2.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                Test Pattern
-              </button>
-            </>
           ) : (
-            <button
-              type="button"
-              onClick={() => endCast(true)}
-              className="w-full px-4 py-2.5 text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white rounded-md flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              Stop Casting{castReceiver ? ` to ${castReceiver.name}` : ''}
-            </button>
+            !busy && (
+              <div className="relative text-center p-6 max-w-md">
+                <Tv className="w-12 h-12 text-line mx-auto mb-4" strokeWidth={1.5} />
+                <h2 className="text-2xl font-semibold text-balance">
+                  {selectedReceiver ? `${selectedReceiver.name} is ready` : 'Choose a TV'}
+                </h2>
+                <p className="text-sm text-muted mt-2 text-balance">
+                  {selectedReceiver
+                    ? 'Cast a whole screen or a single window, with its sound.'
+                    : 'Pick the TV you want to cast to from the list.'}
+                </p>
+              </div>
+            )
           )}
-        </div>
-      </div>
 
-      {/* Right: what the TV is getting */}
-      <div className="lg:col-span-7 border border-slate-800/90 bg-slate-900/50 rounded-lg p-6 flex flex-col justify-between">
-        <div>
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-4 mb-4 border-b border-slate-800/80">
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                <Tv className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span className="truncate">{castReceiver ? castReceiver.name : 'No TV selected'}</span>
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5 font-mono">
-                {castReceiver ? `${castReceiver.device} · ${castReceiver.ip}` : 'Waiting for a TV to join'}
-              </p>
-            </div>
+          {busy && (
             <span
+              role="status"
               data-testid="webrtc-connection-status"
-              className={`text-xs font-mono font-semibold flex items-center gap-1.5 whitespace-nowrap ${
-                phase === 'live' ? 'text-emerald-400' : phase === 'idle' ? 'text-slate-400' : 'text-amber-300'
-              }`}
+              className="absolute left-4 top-4 max-w-[calc(100%-2rem)] rounded-full bg-ink pl-3 pr-4 py-1.5 text-sm font-semibold flex items-center gap-2"
             >
               {phase === 'live' ? (
-                <Radio className="w-3.5 h-3.5" />
-              ) : phase === 'idle' ? null : (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span className="w-2 h-2 rounded-full bg-live shrink-0" />
+              ) : (
+                <Loader2 className="w-4 h-4 text-warn animate-spin shrink-0" />
               )}
-              {statusLabel}
+              <span className="truncate">{statusLabel}</span>
             </span>
-          </div>
+          )}
+        </section>
 
-          <div className="relative rounded-md overflow-hidden border border-slate-800 bg-slate-950 aspect-video mb-4 flex items-center justify-center">
-            <video
-              ref={previewVideoRef}
-              playsInline
-              muted
-              data-testid="outgoing-preview-video"
-              className={`absolute inset-0 w-full h-full object-contain ${busy ? '' : 'invisible'}`}
-            />
-
-            {!busy && (
-              <div className="relative text-center p-6 max-w-md">
-                <Tv className="w-9 h-9 text-slate-600 mx-auto mb-2.5" />
-                {receivers.length === 0 ? (
-                  <>
-                    <p className="text-sm font-medium text-slate-200">Connect a TV</p>
-                    <p className="text-xs text-slate-400 mt-1">
-                      On your TV (or any phone, tablet or laptop on the same Wi-Fi), open this link in the web browser:
-                    </p>
-                    {tvUrl ? (
-                      <div className="mt-3 flex items-center justify-center gap-2">
-                        <code className="text-sm text-sky-300 bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5" data-testid="tv-url">
-                          {tvUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={copyTvUrl}
-                          aria-label="Copy TV link"
-                          className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                        >
-                          {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        </button>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-amber-300 mt-2">
-                        This PC has no network address. Connect it to Wi-Fi or Ethernet.
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <p className="text-sm font-medium text-slate-200">{selectedReceiver?.name} is ready</p>
-                    <p className="text-xs text-slate-400 mt-1">
-                      Press <strong className="text-slate-200">Cast Screen to TV</strong>, or send the test pattern first to check the connection.
-                    </p>
-                  </>
-                )}
-              </div>
-            )}
-
-            {busy && (
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent px-4 py-2.5 flex items-center justify-between text-xs font-mono text-slate-300">
-                <span>Outgoing preview</span>
-                <span>
-                  {senderStats?.width ? `${senderStats.width}x${senderStats.height} @ ${show(senderStats.fps)}fps` : 'starting…'}
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Live measurements (from getStats on both ends) */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-800/80 text-xs" data-testid="live-stats">
-          <div>
-            <span className="text-slate-400 block">Encoder</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5 truncate" title={senderStats?.encoder ?? ''}>
-              {senderStats
-                ? `${show(senderStats.codec)} · ${encoderName(senderStats.encoder)}${
-                    senderStats.hardwareEncoder === true ? ' · hardware' : senderStats.hardwareEncoder === false ? ' · software' : ''
-                  }`
-                : '—'}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">Bitrate sent</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5" data-testid="live-bitrate">
-              {senderStats ? show(senderStats.bitrateMbps, ' Mbps') : '—'}
-              {senderStats?.qualityLimitation && senderStats.qualityLimitation !== 'none' && (
-                <span className="text-amber-300"> · limited by {senderStats.qualityLimitation}</span>
-              )}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">Network RTT / loss</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5">
-              {senderStats ? `${show(senderStats.rttMs, ' ms')} / ${show(senderStats.packetLossPercent, '%')}` : '—'}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">TV decoder</span>
-            <span
-              className="font-mono text-slate-200 font-medium block mt-0.5 truncate"
-              title={tvStats ? `${tvStats.decoder ?? 'decoder name hidden by browser'} · ${tvStats.browser ?? 'browser unknown'}` : ''}
-            >
-              {tvStats ? `${show(tvStats.codec)} · ${tvStats.decoder ?? tvStats.browser ?? 'name hidden'}` : '—'}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">TV playback</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5" data-testid="tv-playback-stats">
-              {tvStats?.width ? `${tvStats.width}x${tvStats.height} @ ${show(tvStats.fps)}fps` : '—'}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">TV buffer / decode</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5">
-              {tvStats ? `${show(tvStats.jitterBufferMs, ' ms')} / ${show(tvStats.decodeMs, ' ms')}` : '—'}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">TV frames decoded / received</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5" data-testid="tv-frames">
-              {tvStats ? `${show(tvStats.framesDecoded)} / ${show(tvStats.framesReceived)}` : '—'}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">TV freezes / keyframe requests</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5">
-              {tvStats ? `${show(tvStats.freezeCount)} / ${show(tvStats.pliCount)}` : '—'}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400 block">TV browser</span>
-            <span className="font-mono text-slate-200 font-medium block mt-0.5">{tvStats ? show(tvStats.browser) : '—'}</span>
-          </div>
-        </div>
+        {liveStats && <LiveStatus stats={liveStats} />}
         {busy && sizeNote && (
-          <p className="mt-3 text-xs text-slate-400" data-testid="tv-size-note">
+          <p className="text-sm text-muted -mt-2" data-testid="tv-size-note">
             {sizeNote}
           </p>
         )}
+
+        <details className="group border-t border-line pt-4">
+          <summary className="list-none inline-flex items-center gap-2 text-sm font-semibold text-muted hover:text-fg rounded">
+            <ChevronRight className="w-4 h-4 transition-transform group-open:rotate-90" />
+            Technical details
+          </summary>
+          <div className="mt-4 grid gap-6">
+            <TechnicalDetails stats={liveStats} />
+            <ConnectionLog entries={logEntries} />
+          </div>
+        </details>
       </div>
-    </section>
+
+      {/* The controls, in the order they're used */}
+      <section aria-label="Cast" className="grid gap-5 rounded-2xl bg-surface border border-line p-5 min-[860px]:sticky min-[860px]:top-6">
+        <div>
+          <h2 className="text-base font-semibold mb-3">{busy ? 'Casting to' : 'Cast to'}</h2>
+          <TvList
+            receivers={receivers}
+            selectedId={busy ? (castReceiverId ?? selectedReceiverId) : selectedReceiverId}
+            castingId={castReceiverId}
+            disabled={busy}
+            onSelect={onSelectReceiver}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-semibold">Sound</h2>
+            {busy ? (
+              <div className="grid gap-1 mt-2 max-w-40" aria-hidden="true">
+                {[audioLevels.left, audioLevels.right].map((level, side) => (
+                  <div key={side} className="h-1 rounded-full bg-line overflow-hidden">
+                    <div
+                      className="h-full bg-live origin-left transition-transform duration-75"
+                      style={{ transform: `scaleX(${level / 100})` }}
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-sm text-muted">{params.audio.enabled ? 'Plays on the TV' : 'Stays off'}</p>
+            )}
+          </div>
+          <Switch
+            label="Send sound to the TV"
+            checked={params.audio.enabled}
+            disabled={busy}
+            onChange={(enabled) => onUpdateParams((prev) => ({ ...prev, audio: { ...prev.audio, enabled } }))}
+          />
+        </div>
+
+        {error && (
+          <p role="alert" data-testid="cast-error" className="text-sm text-warn flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="min-w-0 break-words">{error}</span>
+          </p>
+        )}
+        {notice && !error && (
+          <p role="status" data-testid="cast-notice" className="text-sm text-accent-strong">
+            {notice}
+          </p>
+        )}
+
+        {busy ? (
+          <button
+            type="button"
+            onClick={() => endCast(true)}
+            className="inline-flex items-center justify-center gap-2 rounded-lg h-12 text-base font-semibold bg-danger text-white hover:brightness-110 transition"
+          >
+            <Square className="w-4 h-4 fill-current" />
+            Stop casting
+          </button>
+        ) : (
+          <div className="grid gap-1">
+            <button
+              type="button"
+              disabled={!selectedReceiver}
+              onClick={() => void castScreen()}
+              className={`${primaryButton} h-12 text-base`}
+            >
+              <MonitorUp className="w-5 h-5" />
+              Cast screen to TV
+            </button>
+            <button
+              type="button"
+              disabled={!selectedReceiver}
+              title="A moving clock and a quiet tone, to check the connection"
+              onClick={() => void startCasting('pattern')}
+              className={`${plainButton} h-10`}
+            >
+              Send a test picture
+            </button>
+          </div>
+        )}
+
+        {!busy && rememberedFailures.length > 0 && selectedReceiver && (
+          <p className="text-sm text-muted" data-testid="codec-memory">
+            {selectedReceiver.name} froze with {rememberedFailures.map(codecLabel).join(' and ')} before, so Uv Link skips it.{' '}
+            <button
+              type="button"
+              onClick={() => {
+                writeCodecFailures(selectedReceiver.name, []);
+                setFailuresVersion((v) => v + 1);
+              }}
+              className="text-accent hover:text-accent-strong underline underline-offset-2"
+            >
+              Try again
+            </button>
+          </p>
+        )}
+      </section>
+    </div>
   );
 };

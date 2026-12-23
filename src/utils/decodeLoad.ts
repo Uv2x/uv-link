@@ -44,12 +44,14 @@ export interface DecodeLoadOptions {
   minWidth?: number;
   /** Samples to wait after a change before judging again (stats lag behind). */
   cooldown?: number;
+  /** Start from this extra downscale (when the target frame rate changes during a cast). */
+  initialExtraScale?: number;
 }
 
 export function createDecodeLoadController(options: DecodeLoadOptions): (sample: DecodeLoadSample) => DecodeLoadDecision {
-  const { targetFps, fittedWidth, minWidth = 960, cooldown = 4 } = options;
+  const { targetFps, fittedWidth, minWidth = 960, cooldown = 4, initialExtraScale = 1 } = options;
   const maxExtra = Math.max(1, fittedWidth / minWidth);
-  let extraScale = 1;
+  let extraScale = initialExtraScale;
   let fps = targetFps;
   let overloaded = 0;
   let roomy = 0;

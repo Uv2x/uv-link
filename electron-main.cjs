@@ -204,7 +204,7 @@ if (!app.requestSingleInstanceLock()) {
       minWidth: 900,
       minHeight: 640,
       title: 'Uv Link',
-      backgroundColor: '#020617',
+      backgroundColor: '#0b0d12',
       autoHideMenuBar: true,
       icon: path.join(appRoot, 'build', 'icon.png'),
       webPreferences: {
@@ -218,8 +218,12 @@ if (!app.requestSingleInstanceLock()) {
 
     // Links (e.g. download buttons that open new windows) go to the normal browser.
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-      shell.openExternal(url);
+      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
       return { action: 'deny' };
+    });
+    // This window can capture the screen, so it only ever shows Uv Link's own page.
+    mainWindow.webContents.on('will-navigate', (event, url) => {
+      if (new URL(url).origin !== `http://localhost:${server.port}`) event.preventDefault();
     });
 
     mainWindow.on('closed', () => {
@@ -238,8 +242,10 @@ if (!app.requestSingleInstanceLock()) {
       updater.installOnQuit();
     }
     if (server) {
-      await server.close().catch(() => {});
+      const closing = server;
       server = null;
+      // Never keep an invisible Uv Link running (it would block the next start).
+      await Promise.race([closing.close().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 3000))]);
     }
     app.quit();
   });

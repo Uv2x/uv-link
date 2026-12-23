@@ -48,6 +48,45 @@ export function codecTryOrder(preferred: VideoCodecName, failed: readonly string
   return order.filter((codec, i) => order.indexOf(codec) === i && !failedSet.has(codec));
 }
 
+export interface CodecPlan {
+  /** Offered first. */
+  codec: VideoCodecName;
+  /** Left out of the offer. */
+  exclude: string[];
+  /** Everything had failed on this TV, so the remembered failures should be cleared: start over. */
+  startOver: boolean;
+}
+
+/**
+ * What to offer a TV given the codecs that failed on it before. When none is left to try, forget
+ * the failures rather than send something the TV was never asked about (or nothing at all).
+ */
+export function planCodecs(preferred: VideoCodecName, failed: readonly string[]): CodecPlan {
+  const [next] = codecTryOrder(preferred, failed);
+  return next ? { codec: next, exclude: [...failed], startOver: false } : { codec: preferred, exclude: [], startOver: true };
+}
+
+/** Plenty for music; WebRTC's default is about 32 kbps mono, meant for voice calls. */
+const OPUS_BITRATE = 192_000;
+
+/**
+ * Asks for stereo, music-quality Opus. The receiving side has to say so in its answer; otherwise
+ * browsers mix the sound down to mono. Used by the TV on its own answer, before applying it.
+ */
+export function withStereoOpus(sdp: string): string {
+  const lines = sdp.split('\r\n');
+  const wanted: Record<string, string> = { stereo: '1', 'sprop-stereo': '1', maxaveragebitrate: String(OPUS_BITRATE) };
+  for (const payloadType of lines.flatMap((line) => /^a=rtpmap:(\d+) opus\/48000\/2$/i.exec(line)?.[1] ?? [])) {
+    const prefix = `a=fmtp:${payloadType} `;
+    const at = lines.findIndex((line) => line.startsWith(prefix));
+    const kept = at < 0 ? [] : lines[at].slice(prefix.length).split(';').map((p) => p.trim()).filter((p) => p && !(p.split('=')[0] in wanted));
+    const line = prefix + [...kept, ...Object.entries(wanted).map(([key, value]) => `${key}=${value}`)].join(';');
+    if (at >= 0) lines[at] = line;
+    else lines.splice(lines.findIndex((l) => l.startsWith(`a=rtpmap:${payloadType} `)) + 1, 0, line);
+  }
+  return lines.join('\r\n');
+}
+
 const MEDIA_CODECS = new Set(['h264', 'h265', 'vp8', 'vp9', 'av1']);
 
 /**

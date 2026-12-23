@@ -237,6 +237,40 @@ class AirPlayServerTest {
         assertNull("no further events", recorder.events.poll(300, TimeUnit.MILLISECONDS))
     }
 
+    /** Starts mirroring and returns once the TV shows it. */
+    private fun startMirroring(rtsp: RtspClient, recorder: Recorder) {
+        val plist = "application/x-apple-binary-plist"
+        rtsp.request("POST", "/fp-setup", IphoneCapture.fpSetup1Request, "application/octet-stream")
+        rtsp.request("POST", "/fp-setup", IphoneCapture.fpSetup2Request, "application/octet-stream")
+        val keys = mapOf("ekey" to IphoneCapture.ekey, "eiv" to ByteArray(16), "name" to "Test iPhone")
+        assertEquals(200, rtsp.request("SETUP", "rtsp://127.0.0.1/1", BinaryPlist.write(keys), plist).first)
+        val video = mapOf("streams" to listOf(mapOf("type" to 110L, "streamConnectionID" to 7L)))
+        assertEquals(200, rtsp.request("SETUP", "rtsp://127.0.0.1/1", BinaryPlist.write(video), plist).first)
+        assertEquals("mirror:Test iPhone", recorder.next())
+    }
+
+    @Test
+    fun aPhoneThatVanishesIsDisconnected() {
+        val recorder = Recorder()
+        val config = AirPlayConfig("Test", "AE:00:00:00:00:02", AirPlayIdentity.generate(), "x", 1920, 1080)
+        val server = AirPlayServer(config, recorder, silenceTimeoutMs = 600)
+        try {
+            RtspClient(server.start(0)).use { rtsp ->
+                startMirroring(rtsp, recorder)
+                // An iPhone showing a still picture sends no video, only this keep-alive.
+                repeat(8) {
+                    Thread.sleep(200)
+                    assertEquals(200, rtsp.request("POST", "/feedback").first)
+                }
+                assertNull("still mirroring while the phone is alive", recorder.events.poll())
+                // Then silence, with the connection left open: Wi-Fi lost.
+                assertEquals("mirror-stopped", recorder.next())
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
     @Test
     fun badPairingSignatureClosesTheConnection() {
         val identity = AirPlayIdentity.generate()

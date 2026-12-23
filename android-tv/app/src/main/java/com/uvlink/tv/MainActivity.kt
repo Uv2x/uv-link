@@ -25,6 +25,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -87,6 +88,12 @@ class MainActivity : Activity(), PcFinder.Listener, AirPlayReceiver.Ui, TvUpdate
 
     private val retrySearch = Runnable { if (webView == null) startSearch() }
 
+    /** Back to the PC's page after it crashed, unless the viewer moved on meanwhile. */
+    private val reopenPage = Runnable {
+        val url = prefs().getString(KEY_LAST_URL, null)
+        if (webView == null && url != null) connect(url)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -126,6 +133,7 @@ class MainActivity : Activity(), PcFinder.Listener, AirPlayReceiver.Ui, TvUpdate
         super.onStop()
         // Leaving the app ends the cast and any iPhone mirroring; coming back starts again.
         main.removeCallbacks(retrySearch)
+        main.removeCallbacks(reopenPage)
         finder?.stop()
         finder = null
         disconnect()
@@ -257,6 +265,7 @@ class MainActivity : Activity(), PcFinder.Listener, AirPlayReceiver.Ui, TvUpdate
 
     private fun startSearch() {
         main.removeCallbacks(retrySearch)
+        main.removeCallbacks(reopenPage)
         finder?.stop()
         foundPcs.clear()
         pcList.removeAllViews()
@@ -332,6 +341,15 @@ class MainActivity : Activity(), PcFinder.Listener, AirPlayReceiver.Ui, TvUpdate
                 }
             }
 
+            // The page's process crashed or ran out of memory (Android 8+). Without this Android
+            // closes the whole app; instead open the page again, and the PC resumes the cast.
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (view !== webView) return true
+                disconnect(pageAlive = false)
+                main.postDelayed(reopenPage, REOPEN_MS)
+                return true
+            }
+
             // Stay on the PC's Uv Link pages.
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 request.url.host != pcHost
@@ -397,7 +415,7 @@ class MainActivity : Activity(), PcFinder.Listener, AirPlayReceiver.Ui, TvUpdate
         statusText.text = getString(R.string.connection_failed, url, description)
     }
 
-    private fun disconnect() {
+    private fun disconnect(pageAlive: Boolean = true) {
         val web = webView ?: return
         webView = null
         connectedUrl = null
@@ -405,8 +423,10 @@ class MainActivity : Activity(), PcFinder.Listener, AirPlayReceiver.Ui, TvUpdate
         useHighRefresh(false)
         root.removeView(web)
         applyDualLayout()
-        web.stopLoading()
-        web.loadUrl("about:blank")
+        if (pageAlive) {
+            web.stopLoading()
+            web.loadUrl("about:blank")
+        }
         web.destroy()
         finderView.visibility = View.VISIBLE
     }
@@ -620,6 +640,7 @@ class MainActivity : Activity(), PcFinder.Listener, AirPlayReceiver.Ui, TvUpdate
         private const val KEY_DUAL_LAYOUT = "dualLayout"
         private const val LAYOUT_HINT_MS = 4000L
         private const val RETRY_MS = 8000L
+        private const val REOPEN_MS = 1000L
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
         private const val SLATE_300 = 0xFFCBD5E1.toInt()

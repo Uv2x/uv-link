@@ -29,7 +29,7 @@ the PC app only helps the two find each other; nothing leaves your home network.
 | --- | --- |
 | PC | Windows 10 (version 2004 or later) or Windows 11, 64-bit |
 | Android TV / Google TV | Android 6.0 or later, for the TV app (finds the PC by itself, AirPlay) |
-| Any other TV, phone or laptop | A web browser: it can show the PC's cast at `http://<PC-IP>:3000/?mode=tv` |
+| Any other TV, phone or laptop | A web browser: it can show the PC's cast at `http://<PC-IP>:3000` |
 
 PC and TV must be on the same network. Guest Wi-Fi and the router setting "AP isolation" block the
 connection.
@@ -42,35 +42,36 @@ connection.
    **More info → Run anyway**.
 2. **Android TV:** install the free **Downloader** app from the Play Store, then open either
    `https://github.com/Uv2x/uv-link/releases/latest/download/UvLink-TV.apk` or
-   `http://<your-PC-IP>:3000/tv.apk` (the PC app shows its exact address). Install it and open
+   `http://<your-PC-IP>:3000/tv.apk`. Install it and open
    **Uv Link** on the TV. It finds the PC by itself.
-   **Samsung, LG or another TV:** open `http://<your-PC-IP>:3000/?mode=tv` in the TV's browser instead.
-3. **PC:** pick the TV and press **Cast Screen to TV**.
+   **Samsung, LG or another TV:** open `http://<your-PC-IP>:3000` in the TV's browser instead. The PC
+   app shows the exact address; it's also under **Add a TV**.
+3. **PC:** pick the TV and press **Cast screen to TV**. **Send a test picture** checks the connection
+   without showing your screen.
 
 ## Casting
 
-**Cast Screen to TV** opens a picker with every screen and window:
+**Cast screen to TV** opens a picker with every screen and window:
 
 - **Screens** or a single **window** (a game, a browser, a video player).
 - **Sound:** *All PC sound*, *Only this app* (just the chosen window's program, so notifications and
   Discord stay off the TV), or *No sound*.
 
-The **Settings** panel (remembered between sessions):
+**Settings**, at the top right (remembered between sessions):
 
 | Setting | Choices |
 | --- | --- |
 | Video format | H.264 (default, encoded on the graphics card), VP8, VP9, AV1, H.265. If the TV can't play it, Uv Link switches format by itself. |
 | Frame rate | 30, 60 or 120 fps. 120 fps needs a 120 Hz TV running the Uv Link TV app; the TV switches to 120 Hz while casting. |
-| Quality cap | Max (60 Mbps), High (35 Mbps), Medium (12 Mbps), Low (5 Mbps). Lower helps on busy or 2.4 GHz Wi-Fi. |
-| When the network is busy | Keep it smooth (games, video), keep it sharp (text), or balance both. |
+| Quality | Max (60 Mbps), High (35 Mbps), Medium (12 Mbps), Low (5 Mbps). Lower helps on busy or 2.4 GHz Wi-Fi. |
+| When the Wi-Fi is busy | Keep it smooth (games, video), keep it sharp (text), or balance both. |
+| Sound timing | *Lip sync* keeps sound and picture together (best for videos). *Low delay* gives the lowest picture delay (games, desktop). |
 
-Next to the sound meter, **Lip Sync** keeps sound and picture together (best for videos), and
-**Low Delay** gives the lowest picture delay (games, desktop). Turn on your TV's Game Mode for the
-lowest delay overall.
+Turn on your TV's Game Mode for the lowest delay overall.
 
-The **Connection** panel and the stats under the cast show live measurements only: bitrate,
-round-trip time, the encoder (and whether it's hardware), what the TV decodes, frames decoded and
-received, and freezes.
+While casting, the line under the picture shows the connection, delay, picture size and data rate.
+**Technical details** opens the rest: the encoder, round-trip time, what the TV decodes, freezes, and
+the connection log.
 
 ### Use the TV as a second screen
 
@@ -108,10 +109,16 @@ whose SHA-256 matches the checksum GitHub lists:
 | Problem | What to do |
 | --- | --- |
 | The TV doesn't see the PC, or Downloader can't reach it | Allow Uv Link through Windows Firewall *and* your antivirus firewall (e.g. AVG: Enhanced Firewall → allow `Uv Link.exe`, or mark the network as private). Check the TV's IP address starts like the PC's (e.g. both `192.168.8.x`). |
-| The picture freezes | Uv Link should switch format within seconds and show a note. The stats show frames decoded vs received; the **Connection log** shows `DECODE STALLED` when it happens. |
-| The TV lags behind | It's probably decoding in software. Uv Link shrinks the picture and, if needed, drops to 30 fps; you can also pick a lower quality cap or 30 fps. |
+| The picture freezes | Uv Link should switch format within seconds and show a note. **Technical details** shows frames decoded vs received, and its connection log says `DECODE STALLED` when it happens. |
+| The TV lags behind | It's probably decoding in software. Uv Link shrinks the picture and, if needed, drops to 30 fps; you can also pick a lower quality or 30 fps in **Settings**. |
 | "App not installed" on the TV | An older Uv Link signed with a different key is installed. Uninstall it once, then install again. |
 | iPhone can't find the TV | The Uv Link app must be open on the TV, on the same Wi-Fi. The bottom line of the TV's start screen shows the latest AirPlay event; `http://<TV-IP>:7000/uvlink/log` lists recent ones. |
+
+## Who can use it
+
+- Casts only start on the PC running Uv Link. Other devices on your network can be a TV, but can't cast
+  through it or see the list of TVs, and websites you visit can't reach it.
+- AirPlay has no PIN: anyone on your Wi-Fi can mirror an iPhone to a TV while the Uv Link app is open on it.
 
 ## Limits
 
@@ -139,7 +146,7 @@ listens on port 7000.
 
 ```bash
 npm install
-npm run dev        # http://localhost:3000 (sender) and http://<PC-IP>:3000/?mode=tv (TV)
+npm run dev        # http://localhost:3000 (sender) and http://<PC-IP>:3000 (TV)
 npm test           # web and server tests
 npm run lint       # type check
 npm run electron   # try the PC app without installing it

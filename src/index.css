@@ -1,29 +1,57 @@
 @import "tailwindcss";
-@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* From the app icon: its blue for actions, its green only for "live". */
+  --color-ink: #0b0d12;
+  --color-surface: #13161d;
+  --color-raised: #1c212b;
+  --color-line: #2a303c;
+  --color-fg: #f1f4f9;
+  --color-muted: #9aa4b5;
+  --color-accent: #45bdf7;
+  --color-accent-strong: #7dd3fc;
+  --color-live: #35d399;
+  --color-warn: #fbbf24;
+  --color-danger: #e5484d;
+}
 
 @layer base {
-  :root {
-    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-    --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
-    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  }
-
   body {
+    background: var(--color-ink);
+    color: var(--color-fg);
     font-family: var(--font-sans);
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
-  h1, h2, h3, h4, .font-display {
+  h1, h2, h3 {
     font-family: var(--font-display);
   }
 
-  code, pre, .font-mono {
+  code, .font-mono {
     font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
+  }
+
+  button:not(:disabled), summary, label:has(input:not(:disabled)) {
+    cursor: pointer;
+  }
+
+  :focus-visible, label:has(input:focus-visible) {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  * {
+    scrollbar-color: var(--color-line) transparent;
+    scrollbar-width: thin;
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
-

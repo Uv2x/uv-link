@@ -21,6 +21,7 @@ export class SignalingClient {
   private attempts = 0;
   private closed = false;
   private isConnected = false;
+  private id: string | null = null;
   private readonly makeHello: () => ClientMessage;
   private readonly url: string;
 
@@ -31,6 +32,11 @@ export class SignalingClient {
 
   get connected(): boolean {
     return this.isConnected;
+  }
+
+  /** Our id on the server; a new one after every reconnect. */
+  get clientId(): string | null {
+    return this.id;
   }
 
   connect(): void {
@@ -56,6 +62,7 @@ export class SignalingClient {
       } catch {
         return;
       }
+      if (msg.type === 'welcome') this.id = msg.clientId;
       for (const listener of [...this.messageListeners]) listener(msg);
     };
     ws.onclose = () => {

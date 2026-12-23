@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, ArrowUpCircle, Check, Loader2, RefreshCw } from 'lucide-react';
+import { plainButton, primaryButton } from './ui';
 import type { UpdateStatus } from '../shared/updates';
 
 /**
@@ -54,88 +54,55 @@ export const UpdateBar: React.FC = () => {
     ? new Date(checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : null;
 
-  let icon = <ArrowUpCircle className="w-4 h-4 text-sky-400 shrink-0" />;
-  let message: React.ReactNode;
-  let tone = 'text-slate-300';
-
+  let message: string;
+  let tone = 'text-muted';
   if (restarting) {
-    icon = <Loader2 className="w-4 h-4 text-sky-400 shrink-0 animate-spin" />;
-    message = `Installing v${latestVersion}… Uv Link restarts in a moment.`;
-    tone = 'text-sky-300';
+    message = `Installing ${latestVersion}. Uv Link restarts in a moment.`;
+    tone = 'text-fg';
   } else if (state === 'disabled') {
-    message = 'Automatic updates come with the installed PC app.';
-    tone = 'text-slate-400';
+    message = 'Updates come with the installed PC app';
   } else if (state === 'checking') {
-    icon = <Loader2 className="w-4 h-4 text-sky-400 shrink-0 animate-spin" />;
-    message = 'Checking GitHub for updates…';
+    message = 'Checking for updates…';
   } else if (state === 'downloading') {
-    icon = <Loader2 className="w-4 h-4 text-sky-400 shrink-0 animate-spin" />;
-    message = `Downloading v${latestVersion}… ${progress != null ? Math.round(progress * 100) : 0}%`;
-    tone = 'text-sky-300';
+    message = `Downloading ${latestVersion}, ${progress != null ? Math.round(progress * 100) : 0}%`;
   } else if (state === 'ready') {
-    message = `v${latestVersion} is ready. It installs when you restart or close Uv Link.`;
-    tone = 'text-amber-300 font-semibold';
+    message = `Version ${latestVersion} is ready. It installs when you restart or close Uv Link.`;
+    tone = 'text-fg';
   } else if (state === 'error') {
-    icon = <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />;
     message = `Couldn't update: ${error}`;
-    tone = 'text-rose-300';
+    tone = 'text-warn';
   } else if (state === 'up-to-date') {
-    icon = <Check className="w-4 h-4 text-emerald-400 shrink-0" />;
-    message = `Up to date${checkedTime ? ` (checked ${checkedTime})` : ''}`;
-    tone = 'text-emerald-300';
+    message = `Up to date${checkedTime ? `, checked at ${checkedTime}` : ''}`;
   } else {
-    message = 'Checks GitHub for updates automatically.';
+    message = 'Updates itself automatically';
   }
 
   return (
-    <div
-      data-testid="update-bar"
-      className="border border-slate-800/90 bg-slate-900/40 rounded-lg px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-    >
-      <div className="flex flex-wrap items-center gap-3 min-w-0">
-        <span className="text-xs font-semibold text-white whitespace-nowrap flex items-center gap-1.5">
-          {icon}
-          Uv Link v{currentVersion}
-        </span>
-        <span className="text-slate-600" aria-hidden="true">
-          ·
-        </span>
-        <span data-testid="update-status" role="status" className={`text-xs ${tone}`}>
-          {message}
-        </span>
-        {releaseUrl && latestVersion && (state === 'downloading' || state === 'ready') && (
-          <a href={releaseUrl} target="_blank" rel="noreferrer" className="text-xs text-sky-400 hover:text-sky-300 underline">
-            What&apos;s new in v{latestVersion}
-          </a>
-        )}
-      </div>
-
-      {canControl && !restarting && (
-        <div className="flex items-center gap-2 shrink-0">
-          {state === 'ready' ? (
-            <button
-              type="button"
-              onClick={install}
-              disabled={busy}
-              data-testid="update-install"
-              className="px-3.5 py-1.5 text-xs font-semibold bg-sky-400 hover:bg-sky-300 text-slate-950 rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
-            >
-              <ArrowUpCircle className="w-3.5 h-3.5" />
-              Restart to update
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void post('/api/update/check')}
-              disabled={busy || active}
-              data-testid="update-check"
-              className="px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${busy || active ? 'animate-spin text-sky-400' : ''}`} />
-              {state === 'error' ? 'Try again' : 'Check now'}
-            </button>
-          )}
-        </div>
+    <div data-testid="update-bar" className="min-h-9 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted">
+      <span>Uv Link {currentVersion}</span>
+      <span data-testid="update-status" role="status" className={tone}>
+        {message}
+      </span>
+      {releaseUrl && latestVersion && (state === 'downloading' || state === 'ready') && (
+        <a href={releaseUrl} target="_blank" rel="noreferrer" className="text-accent hover:text-accent-strong underline underline-offset-2">
+          What&apos;s new
+        </a>
+      )}
+      {canControl && !restarting && state === 'ready' && (
+        <button type="button" onClick={install} disabled={busy} data-testid="update-install" className={`${primaryButton} px-4 py-1.5`}>
+          Restart to update
+        </button>
+      )}
+      {canControl && !restarting && state !== 'ready' && (
+        <button
+          type="button"
+          onClick={() => void post('/api/update/check')}
+          disabled={busy || active}
+          data-testid="update-check"
+          className={`${plainButton} px-3 py-1.5`}
+        >
+          {state === 'error' ? 'Try again' : 'Check for updates'}
+        </button>
       )}
     </div>
   );

@@ -1,5 +1,4 @@
 import React from 'react';
-import { RotateCcw, SlidersHorizontal } from 'lucide-react';
 import {
   CODEC_OPTIONS,
   DEFAULT_SETTINGS,
@@ -8,129 +7,122 @@ import {
   type FrameRate,
   type QualityPreset
 } from '../utils/castSettings';
+import { Dialog, Segmented, plainButton, primaryButton } from './ui';
 
 interface CastSettingsPanelProps {
   settings: CastSettings;
   onChange: (updater: (prev: CastSettings) => CastSettings) => void;
   /** Highest frame rate the selected TV can show. */
   tvMaxFps: number | null;
+  onClose: () => void;
 }
 
-const FRAME_RATES: FrameRate[] = [30, 60, 120];
+const FRAME_RATES = ([30, 60, 120] as FrameRate[]).map((fps) => ({ value: fps, label: `${fps} fps` }));
+const QUALITIES = (Object.keys(QUALITY_PRESETS) as QualityPreset[]).map((key) => ({ value: key, label: QUALITY_PRESETS[key].label }));
 
-/** The settings that change the cast. Changes apply to a running cast right away (format: next cast). */
-export const CastSettingsPanel: React.FC<CastSettingsPanelProps> = ({ settings, onChange, tvMaxFps }) => {
+const SELECT = 'w-full bg-ink border border-line rounded-lg px-3 py-2 text-sm text-fg';
+
+const Setting: React.FC<{ title: string; hint: string; children: React.ReactNode }> = ({ title, hint, children }) => (
+  <div className="grid gap-x-6 gap-y-2 sm:grid-cols-[1fr_17rem] py-5 first:pt-0 last:pb-0 border-b border-line last:border-0">
+    <div>
+      <h3 className="text-sm font-semibold">{title}</h3>
+      <p className="text-sm text-muted mt-1 leading-relaxed">{hint}</p>
+    </div>
+    <div>{children}</div>
+  </div>
+);
+
+/** The settings that change the cast. Picture settings apply to a running cast right away; format and sound timing to the next. */
+export const CastSettingsPanel: React.FC<CastSettingsPanelProps> = ({ settings, onChange, tvMaxFps, onClose }) => {
   const codecHint = CODEC_OPTIONS.find((c) => c.value === settings.codec)?.hint ?? '';
-  const button = (active: boolean) =>
-    `px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-      active ? 'bg-sky-400 text-slate-950 font-semibold' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
-    }`;
+  const fpsHint =
+    settings.targetFps !== 120
+      ? 'Lower is easier on slow TVs and busy Wi-Fi.'
+      : tvMaxFps !== null && tvMaxFps >= 120
+        ? 'This TV can show 120 Hz and switches to it while casting.'
+        : `Needs a 120 Hz TV running the Uv Link TV app.${tvMaxFps !== null ? ` This TV gets ${tvMaxFps} fps.` : ''}`;
 
   return (
-    <section
-      id="settings"
-      aria-label="Cast settings"
-      className="border border-slate-800/90 bg-slate-900/50 rounded-lg p-6 scroll-mt-24"
-      data-testid="cast-settings"
+    <Dialog
+      title="Settings"
+      onClose={onClose}
+      width="max-w-2xl"
+      testId="cast-settings"
+      footer={
+        <div className="flex items-center justify-between gap-3">
+          <button type="button" onClick={() => onChange(() => DEFAULT_SETTINGS)} className={`${plainButton} px-3 py-2 -ml-3`}>
+            Reset to defaults
+          </button>
+          <button type="button" onClick={onClose} className={`${primaryButton} px-5 py-2`}>
+            Done
+          </button>
+        </div>
+      }
     >
-      <div className="flex items-center justify-between gap-3 pb-4 mb-5 border-b border-slate-800/80">
-        <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-          <SlidersHorizontal className="w-4 h-4 text-sky-400" />
-          Settings
-        </h2>
-        <button
-          type="button"
-          onClick={() => onChange(() => DEFAULT_SETTINGS)}
-          className="px-2.5 py-1 text-xs text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 rounded flex items-center gap-1.5"
+      <Setting title="Quality" hint={`${QUALITY_PRESETS[settings.quality].hint}.`}>
+        <Segmented
+          label="Quality"
+          value={settings.quality}
+          options={QUALITIES}
+          onChange={(quality) => onChange((prev) => ({ ...prev, quality }))}
+        />
+      </Setting>
+
+      <Setting title="Frame rate" hint={fpsHint}>
+        <Segmented
+          label="Frame rate"
+          value={settings.targetFps}
+          options={FRAME_RATES}
+          onChange={(targetFps) => onChange((prev) => ({ ...prev, targetFps }))}
+        />
+      </Setting>
+
+      <Setting title="When the Wi-Fi is busy" hint="Smooth suits games and video. Sharp suits text and documents.">
+        <select
+          aria-label="When the Wi-Fi is busy"
+          value={settings.degradationPreference}
+          onChange={(e) => onChange((prev) => ({ ...prev, degradationPreference: e.target.value as RTCDegradationPreference }))}
+          className={SELECT}
         >
-          <RotateCcw className="w-3 h-3" />
-          Reset
-        </button>
-      </div>
+          <option value="maintain-framerate">Keep it smooth</option>
+          <option value="maintain-resolution">Keep it sharp</option>
+          <option value="balanced">Balance both</option>
+        </select>
+      </Setting>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div>
-          <label htmlFor="codec-select" className="block text-xs font-medium text-slate-300 mb-1.5">
-            Video format (tried first)
-          </label>
-          <select
-            id="codec-select"
-            value={settings.codec}
-            onChange={(e) => onChange((prev) => ({ ...prev, codec: e.target.value as CastSettings['codec'] }))}
-            className="w-full bg-slate-950 border border-slate-800 rounded-md px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
-          >
-            {CODEC_OPTIONS.map((c) => (
-              <option key={c.value} value={c.value}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-          <p className="text-xs text-slate-400 mt-1.5">
-            {codecHint} If the TV can&apos;t play it, Uv Link switches format by itself.
-          </p>
-        </div>
+      <Setting
+        title="Sound timing"
+        hint={
+          settings.audio.lipSyncLock
+            ? 'Voices match the picture. Best for videos. Applies to the next cast.'
+            : 'The picture arrives as early as possible. Best for games. Applies to the next cast.'
+        }
+      >
+        <Segmented
+          label="Sound timing"
+          value={settings.audio.lipSyncLock ? 'sync' : 'fast'}
+          options={[
+            { value: 'sync', label: 'Lip sync' },
+            { value: 'fast', label: 'Low delay' }
+          ]}
+          onChange={(value) => onChange((prev) => ({ ...prev, audio: { ...prev.audio, lipSyncLock: value === 'sync' } }))}
+        />
+      </Setting>
 
-        <div>
-          <span className="block text-xs font-medium text-slate-300 mb-1.5">Frame rate</span>
-          <div className="flex gap-1.5" role="group" aria-label="Frame rate">
-            {FRAME_RATES.map((fps) => (
-              <button
-                key={fps}
-                type="button"
-                aria-pressed={settings.targetFps === fps}
-                onClick={() => onChange((prev) => ({ ...prev, targetFps: fps }))}
-                className={button(settings.targetFps === fps)}
-              >
-                {fps} fps
-              </button>
-            ))}
-          </div>
-          <p className="text-xs text-slate-400 mt-1.5">
-            {settings.targetFps === 120
-              ? tvMaxFps !== null && tvMaxFps >= 120
-                ? 'This TV can show 120 Hz: it switches to 120 Hz while casting.'
-                : `120 fps needs a 120 Hz TV running the Uv Link TV app.${tvMaxFps !== null ? ` This TV shows up to ${tvMaxFps} fps, so it gets ${tvMaxFps}.` : ''}`
-              : 'Lower frame rates use less bandwidth and are easier for slow TVs.'}
-          </p>
-        </div>
-
-        <div>
-          <span className="block text-xs font-medium text-slate-300 mb-1.5">Quality cap</span>
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Quality cap">
-            {(Object.keys(QUALITY_PRESETS) as QualityPreset[]).map((key) => (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={settings.quality === key}
-                onClick={() => onChange((prev) => ({ ...prev, quality: key }))}
-                className={button(settings.quality === key)}
-              >
-                {QUALITY_PRESETS[key].label}
-              </button>
-            ))}
-          </div>
-          <p className="text-xs text-slate-400 mt-1.5">{QUALITY_PRESETS[settings.quality].hint}</p>
-        </div>
-
-        <div>
-          <label htmlFor="degradation-select" className="block text-xs font-medium text-slate-300 mb-1.5">
-            When the network is busy
-          </label>
-          <select
-            id="degradation-select"
-            value={settings.degradationPreference}
-            onChange={(e) =>
-              onChange((prev) => ({ ...prev, degradationPreference: e.target.value as RTCDegradationPreference }))
-            }
-            className="w-full bg-slate-950 border border-slate-800 rounded-md px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
-          >
-            <option value="maintain-framerate">Keep it smooth (lower sharpness)</option>
-            <option value="maintain-resolution">Keep it sharp (lower frame rate)</option>
-            <option value="balanced">Balance both</option>
-          </select>
-          <p className="text-xs text-slate-400 mt-1.5">Games and video: smooth. Text and documents: sharp.</p>
-        </div>
-      </div>
-    </section>
+      <Setting title="Video format" hint={`${codecHint} If the TV can't play it, Uv Link switches by itself. Applies to the next cast.`}>
+        <select
+          aria-label="Video format"
+          value={settings.codec}
+          onChange={(e) => onChange((prev) => ({ ...prev, codec: e.target.value as CastSettings['codec'] }))}
+          className={SELECT}
+        >
+          {CODEC_OPTIONS.map((c) => (
+            <option key={c.value} value={c.value}>
+              {c.label}
+            </option>
+          ))}
+        </select>
+      </Setting>
+    </Dialog>
   );
 };

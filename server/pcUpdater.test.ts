@@ -155,3 +155,21 @@ test('explains GitHub rate limits and installs on quit only when ready', async (
     await github.close();
   }
 });
+
+test('a failed check later on keeps an update that is already downloaded', async () => {
+  const release = { tag: 'v1.2.0', installer: crypto.randomBytes(1000), status: undefined as number | undefined };
+  const github = await fakeGitHub(release);
+  const { updater, installs } = setup(github.apiBase);
+  try {
+    await updater.check();
+    await updater.settled();
+    release.status = 500;
+    await updater.check();
+    assert.equal(updater.status().state, 'ready');
+    assert.equal(updater.status().latestVersion, '1.2.0');
+    assert.equal(updater.installOnQuit(), true);
+    assert.equal(installs.length, 1);
+  } finally {
+    await github.close();
+  }
+});

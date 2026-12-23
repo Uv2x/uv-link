@@ -64,6 +64,7 @@ export function createPcUpdater(options: PcUpdaterOptions): PcUpdater {
     checkedAt: null
   };
   let readyInstaller: string | null = null;
+  let readyVersion: string | null = null;
   let downloadTask: Promise<void> = Promise.resolve();
   let busy = false;
   let installing = false;
@@ -180,7 +181,16 @@ export function createPcUpdater(options: PcUpdaterOptions): PcUpdater {
       try {
         pending = await checkRelease(signal);
       } catch (err) {
-        if (!signal.aborted) fail(err);
+        if (!signal.aborted) {
+          fail(err);
+          // Offline now, but an update downloaded earlier can still be installed.
+          if (readyInstaller && fs.existsSync(readyInstaller)) {
+            state.state = 'ready';
+            state.latestVersion = readyVersion;
+            state.error = null;
+            state.progress = 1;
+          }
+        }
       }
       if (!pending) {
         busy = false;
@@ -190,6 +200,7 @@ export function createPcUpdater(options: PcUpdaterOptions): PcUpdater {
       downloadTask = (async () => {
         try {
           readyInstaller = await download(asset, version, signal);
+          readyVersion = version;
           state.state = 'ready';
           state.progress = 1;
           log(`v${version} is ready to install`);

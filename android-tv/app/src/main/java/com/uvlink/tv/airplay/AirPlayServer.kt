@@ -44,8 +44,15 @@ interface AirPlayListener {
  * AirPlay screen-mirroring receiver (the AirPlay 1 / "legacy pairing" protocol that UxPlay and
  * java-airplay also implement): RTSP control connection, pairing, FairPlay key exchange, then a
  * TCP stream of encrypted H.264 and a UDP stream of encrypted AAC-ELD.
+ *
+ * @param silenceTimeoutMs a phone that is mirroring or playing sound but hasn't sent anything for this
+ *   long (it normally does every 2 seconds) has left the network; its session is ended.
  */
-class AirPlayServer(private val config: AirPlayConfig, private val listener: AirPlayListener) {
+class AirPlayServer(
+    private val config: AirPlayConfig,
+    private val listener: AirPlayListener,
+    private val silenceTimeoutMs: Long = 20_000
+) {
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -64,6 +71,7 @@ class AirPlayServer(private val config: AirPlayConfig, private val listener: Air
         val socket = bind(preferredPort) ?: bind(0)!!
         serverSocket = socket
         thread(name = "UvAirPlay-accept", isDaemon = true) { acceptLoop(socket) }
+        thread(name = "UvAirPlay-watchdog", isDaemon = true) { endSilentSessions(socket) }
         AirPlayLog.i("AirPlay receiver \"${config.name}\" listening on port ${socket.localPort}")
         return socket.localPort
     }
@@ -109,6 +117,18 @@ class AirPlayServer(private val config: AirPlayConfig, private val listener: Air
         }
     }
 
+    /**
+     * A phone that loses Wi-Fi or power never closes its sockets, and reading from them would wait
+     * forever with its last picture frozen on the TV.
+     */
+    private fun endSilentSessions(socket: ServerSocket) {
+        while (!socket.isClosed) {
+            Thread.sleep(minOf(2_000L, silenceTimeoutMs / 4))
+            val all = synchronized(connections) { connections.toList() }
+            all.filter { it.isSilent() }.forEach { it.endSilent() }
+        }
+    }
+
     // ------------------------------------------------------------------ Control connection
 
     private inner class Connection(private val socket: Socket) {
@@ -125,14 +145,31 @@ class AirPlayServer(private val config: AirPlayConfig, private val listener: Air
         private var audio: AudioStream? = null
         @Volatile
         private var closed = false
+        @Volatile
+        private var lastHeardNs = System.nanoTime()
+
+        /** Something arrived from the phone: a request, video or sound. */
+        fun heard() {
+            lastHeardNs = System.nanoTime()
+        }
+
+        fun isSilent(): Boolean =
+            (mirror != null || audio != null) && System.nanoTime() - lastHeardNs > silenceTimeoutMs * 1_000_000
+
+        fun endSilent() {
+            AirPlayLog.i("\"$clientName\" disappeared from the network; ending its session")
+            close()
+        }
 
         fun run() {
             try {
                 socket.tcpNoDelay = true
+                socket.keepAlive = true // finds vanished phones that weren't playing anything
                 val input = BufferedInputStream(socket.getInputStream())
                 val output = BufferedOutputStream(socket.getOutputStream())
                 while (!closed) {
                     val request = Rtsp.read(input) ?: break
+                    heard()
                     val response = try {
                         handle(request)
                     } catch (e: PairingException) {
@@ -455,6 +492,7 @@ class AirPlayServer(private val config: AirPlayConfig, private val listener: Air
                 val header = ByteArray(128)
                 while (!stopped) {
                     input.readFully(header)
+                    owner.heard()
                     val size = littleEndianInt(header, 0)
                     if (size < 0 || size > MAX_VIDEO_PACKET) throw IOException("bad video packet size $size")
                     val payload = ByteArray(size)
@@ -538,6 +576,7 @@ class AirPlayServer(private val config: AirPlayConfig, private val listener: Air
                 while (!stopped) {
                     packet.setData(buffer)
                     data.receive(packet)
+                    owner.heard()
                     val length = packet.length
                     if (length < 12 || (buffer[1].toInt() and 0x7f) != RTP_AUDIO) continue
                     // Each AAC-ELD frame arrives three times; play every sequence number once, in order.

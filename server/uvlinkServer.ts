@@ -24,6 +24,7 @@ import type {
 } from '../src/shared/protocol';
 import type { UpdateStatus } from '../src/shared/updates';
 import type { PcUpdater } from './pcUpdater';
+import { isHomeNetworkHost, isLoopbackAddress, isOwnPage, securityHeaders } from './requestTrust';
 
 // The PC app (electron-main.cjs) loads these from the same bundle as the server.
 export { createPcUpdater } from './pcUpdater';
@@ -46,6 +47,8 @@ export interface UvLinkServerOptions {
   printBanner?: boolean;
   /** The installed PC app's updater (see pcUpdater.ts); absent for the dev server. */
   updater?: PcUpdater;
+  /** How long a TV that dropped off during a cast may take to come back (tests shorten it). */
+  castGraceMs?: number;
   /** PC app only: lists screens and windows, and takes the one to capture next (electron-main.cjs). */
   capture?: {
     sources: () => Promise<CaptureSource[]>;
@@ -71,6 +74,10 @@ export const DOWNLOADS = {
 const MAX_LOGS = 40;
 /** How long a TV that dropped its WebSocket stays listed, so a Wi-Fi blip doesn't end the cast. */
 const TV_RECONNECT_GRACE_MS = 5000;
+/** The same while a cast is running: long enough for a router restart; the PC reconnects by itself. */
+const TV_CAST_GRACE_MS = 60_000;
+/** Closing waits at most this long for the mDNS goodbye. */
+const MDNS_GOODBYE_MS = 1000;
 const HEARTBEAT_MS = 15000;
 const PORT_FALLBACK_ATTEMPTS = 10;
 
@@ -81,6 +88,8 @@ interface ClientConn {
   /** For TVs: the receiver id this socket speaks for. */
   receiverId: string | null;
   ip: string;
+  /** On the PC running Uv Link, not another device. */
+  isThisPc: boolean;
   isAlive: boolean;
 }
 
@@ -182,6 +191,7 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
     printBanner = true,
     updater,
     appVersion = '0.0.0',
+    castGraceMs = TV_CAST_GRACE_MS,
     capture
   } = options;
 
@@ -190,6 +200,13 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
   const lanUrls = () => lanAddresses().map((address) => `http://${address}:${activePort}`);
 
   const app = express();
+  app.disable('x-powered-by');
+  const headers = securityHeaders(dev);
+  app.use((req, res, next) => {
+    res.set(headers);
+    if (isHomeNetworkHost(req.headers.host)) next();
+    else res.status(403).type('text/plain').send('Open Uv Link by its IP address.');
+  });
   app.use(express.json({ limit: '32kb' }));
 
   const httpServer = createServer(app);
@@ -257,6 +274,10 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
 
   // ---------------------------------------------------------------- REST
 
+  /** From this PC, not another device on the network. */
+  const isLocalRequest = (req: express.Request) =>
+    isLoopbackAddress(req.socket.remoteAddress) && isHomeNetworkHost(req.headers.host);
+
   app.get('/api/info', (_req, res) => {
     res.json({
       app: 'uvlink',
@@ -271,7 +292,12 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
     });
   });
 
-  app.get('/api/receivers', (_req, res) => {
+  app.get('/api/receivers', (req, res) => {
+    // A TV's id is its key to its place in the list (and to the cast it's showing): this PC only.
+    if (!isLocalRequest(req)) {
+      res.status(403).json({ error: 'Only the PC running Uv Link can do this.' });
+      return;
+    }
     res.json({
       receivers: receiverList(),
       packetLogs: packetLogs.slice(0, 25),
@@ -314,9 +340,7 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
 
   // ---------------------------------------------------------------- Updates (PC app)
 
-  /** Only the PC app's own window (localhost) may check or install; other devices just see the status. */
-  const isLocalRequest = (req: express.Request) =>
-    ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '');
+  // Only the PC app's own window may check or install; other devices just see the status.
 
   const updateStatus = (req: express.Request): UpdateStatus =>
     updater
@@ -397,14 +421,22 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
   // ---------------------------------------------------------------- Signaling
 
   httpServer.on('upgrade', (request, socket, head) => {
-    const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    // A device that vanishes mid-handshake must not take the server down.
+    socket.on('error', () => socket.destroy());
+    const pathname = (request.url ?? '/').split('?')[0];
+    const isOurs = pathname === '/ws/signaling' || pathname === '/ws/app-audio';
+    if (isOurs && !isOwnPage(request.headers)) {
+      // Another website open in a browser on this network.
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
     if (pathname === '/ws/signaling') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
     } else if (pathname === '/ws/app-audio') {
       // One program's sound for "this app only", as raw PCM. PC app window only.
-      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress ?? '');
+      const local = isLoopbackAddress(request.socket.remoteAddress);
       const audio = local && capture?.openAppAudio ? capture.openAppAudio() : null;
       if (!audio) {
         socket.destroy();
@@ -445,6 +477,10 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
       existing.info = { ...existing.info, name, device, ip: client.ip, maxFps };
       sendTo(client, welcome(client));
       log('TV → Server', 'TV RECONNECTED', `${name} is back from ${client.ip}`);
+      if (existing.activeSenderId && msg.castFrom !== existing.activeSenderId) {
+        // The TV's page restarted (or gave up) and lost the video: ask the PC to send it again.
+        sendTo(clients.get(existing.activeSenderId), { type: 'webrtc:resend', receiverId: id });
+      }
     } else {
       receivers.set(id, {
         info: { id, name, device, ip: client.ip, status: 'idle', connectedAt: Date.now(), maxFps },
@@ -464,10 +500,20 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
       case 'hello': {
         if (msg.role === 'tv') {
           handleTvHello(client, msg);
-        } else {
+        } else if (client.isThisPc) {
           client.role = 'sender';
           sendTo(client, welcome(client));
+        } else {
+          log('Server', 'REFUSED', `${client.ip} tried to cast; casts only start on this PC`);
+          client.ws.close(1008, 'Casts only start on the PC running Uv Link.');
         }
+        return;
+      }
+
+      case 'tv:bye': {
+        // The viewer left TV mode on purpose: don't wait for this TV to come back.
+        const record = client.receiverId ? receivers.get(client.receiverId) : undefined;
+        if (client.role === 'tv' && record?.clientId === client.id) removeReceiver(record);
         return;
       }
 
@@ -485,12 +531,27 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
         if (client.role !== 'sender' || typeof msg.sdp !== 'string') return;
         const record = receivers.get(String(msg.to));
         const tv = record?.clientId ? clients.get(record.clientId) : undefined;
-        if (!record || !tv) {
-          sendTo(client, { type: 'webrtc:ended', receiverId: String(msg.to), reason: 'That TV is not connected right now.' });
+        const otherSender = record?.activeSenderId && record.activeSenderId !== client.id ? record.activeSenderId : null;
+        if (record && otherSender && msg.resume !== undefined && msg.resume !== otherSender) {
+          // This cast lost its connection and someone else has started one since: leave theirs alone.
+          sendTo(client, {
+            type: 'webrtc:ended',
+            receiverId: record.info.id,
+            reason: `Another device started casting to ${record.info.name}.`
+          });
           return;
         }
-        if (record.activeSenderId && record.activeSenderId !== client.id) {
-          sendTo(clients.get(record.activeSenderId), {
+        if (!record || !tv || tv.ws.readyState !== WebSocket.OPEN) {
+          sendTo(client, {
+            type: 'webrtc:ended',
+            receiverId: String(msg.to),
+            reason: 'That TV is not connected right now.',
+            tvOffline: true
+          });
+          return;
+        }
+        if (otherSender) {
+          sendTo(clients.get(otherSender), {
             type: 'webrtc:ended',
             receiverId: record.info.id,
             reason: `Another device started casting to ${record.info.name}.`
@@ -531,6 +592,7 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
         sendTo(record.clientId ? clients.get(record.clientId) : undefined, { type: 'webrtc:stop', from: client.id });
         setActiveSender(record, null);
         log('Sender → TV', 'STOP', `Cast to ${record.info.name} ended by the PC`, size);
+        if (!record.clientId) removeReceiver(record);
         return;
       }
 
@@ -559,6 +621,21 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
     }
   };
 
+  /** Takes a TV off the list and ends the cast to it, if any. */
+  const removeReceiver = (record: ReceiverRecord) => {
+    if (record.removalTimer) clearTimeout(record.removalTimer);
+    receivers.delete(record.info.id);
+    if (record.activeSenderId) {
+      sendTo(clients.get(record.activeSenderId), {
+        type: 'webrtc:ended',
+        receiverId: record.info.id,
+        reason: `${record.info.name} disconnected.`
+      });
+    }
+    log('TV → Server', 'TV OFFLINE', `${record.info.name} left`);
+    publishReceivers();
+  };
+
   const handleDisconnect = (client: ClientConn) => {
     clients.delete(client.id);
 
@@ -568,6 +645,8 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
         sendTo(record.clientId ? clients.get(record.clientId) : undefined, { type: 'webrtc:stop', from: client.id });
         setActiveSender(record, null);
         log('Server', 'SENDER LEFT', `PC closed the page; stopped cast to ${record.info.name}`);
+        // Only the cast kept an absent TV on the list this long.
+        if (!record.clientId) removeReceiver(record);
       }
       return;
     }
@@ -577,18 +656,11 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
       // Ignore sockets that were already replaced by a reconnect.
       if (!record || record.clientId !== client.id) return;
       record.clientId = null;
-      record.removalTimer = setTimeout(() => {
-        receivers.delete(record.info.id);
-        if (record.activeSenderId) {
-          sendTo(clients.get(record.activeSenderId), {
-            type: 'webrtc:ended',
-            receiverId: record.info.id,
-            reason: `${record.info.name} disconnected.`
-          });
-        }
-        log('TV → Server', 'TV OFFLINE', `${record.info.name} left`);
-        publishReceivers();
-      }, TV_RECONNECT_GRACE_MS);
+      if (record.removalTimer) clearTimeout(record.removalTimer);
+      record.removalTimer = setTimeout(
+        () => removeReceiver(record),
+        record.activeSenderId ? castGraceMs : TV_RECONNECT_GRACE_MS
+      );
     }
   };
 
@@ -599,9 +671,14 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
       role: 'unknown',
       receiverId: null,
       ip: cleanIp(request.socket.remoteAddress),
+      isThisPc: isLoopbackAddress(request.socket.remoteAddress),
       isAlive: true
     };
     clients.set(client.id, client);
+
+    // A broken or oversized message: ws closes the connection itself ('close' follows). Without a
+    // listener the error would stop the whole app.
+    ws.on('error', (err) => console.warn(`Uv Link: dropped the connection from ${client.ip}: ${err.message}`));
 
     ws.on('pong', () => {
       client.isAlive = true;
@@ -698,13 +775,24 @@ export async function startUvLinkServer(options: UvLinkServerOptions): Promise<R
       if (record.removalTimer) clearTimeout(record.removalTimer);
     }
     for (const client of clients.values()) client.ws.terminate();
+    for (const ws of appAudioWss.clients) ws.terminate();
     if (bonjour) {
       const instance = bonjour;
-      await new Promise<void>((resolve) => instance.unpublishAll(() => resolve()));
+      await new Promise<void>((resolve) => {
+        const giveUp = setTimeout(resolve, MDNS_GOODBYE_MS);
+        instance.unpublishAll(() => {
+          clearTimeout(giveUp);
+          resolve();
+        });
+      });
       instance.destroy();
     }
     await closeVite?.();
-    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      httpServer.close(() => resolve());
+      // Don't wait for a device that is still downloading the TV app.
+      httpServer.closeAllConnections();
+    });
   };
 
   return { port: activePort, lanUrls, close };

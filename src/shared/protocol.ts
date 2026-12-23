@@ -82,12 +82,19 @@ export interface TvStatsReport {
   browser: string | null;
 }
 
-/** Messages a browser sends to the server. `to` is a TV id (from senders) or a sender client id (from TVs). */
+/**
+ * Messages a browser sends to the server. A TV's `castFrom` is the sender whose cast it is still
+ * showing when it (re)connects; if that's missing, the server asks the sender for the video again.
+ * `to` is a TV id (from senders) or a sender client id (from TVs).
+ */
 export type ClientMessage =
   | { type: 'hello'; role: 'sender' }
-  | { type: 'hello'; role: 'tv'; tvId: string; name: string; device: string; maxFps?: number }
+  | { type: 'hello'; role: 'tv'; tvId: string; name: string; device: string; maxFps?: number; castFrom?: string | null }
+  /** The viewer left TV mode on purpose (not a Wi-Fi drop or a reload). */
+  | { type: 'tv:bye' }
   | { type: 'tv:rename'; name: string }
-  | { type: 'webrtc:offer'; to: string; sdp: string }
+  /** `resume`: continues a cast this sender offered under that client id; never takes the TV from someone else. */
+  | { type: 'webrtc:offer'; to: string; sdp: string; resume?: string }
   | { type: 'webrtc:answer'; to: string; sdp: string }
   | { type: 'webrtc:ice'; to: string; candidate: RTCIceCandidateInit }
   | { type: 'webrtc:stop'; to: string }
@@ -111,7 +118,9 @@ export type ServerMessage =
   | { type: 'webrtc:answer'; from: string; sdp: string }
   | { type: 'webrtc:ice'; from: string; candidate: RTCIceCandidateInit }
   | { type: 'webrtc:stop'; from: string }
-  /** Sent to a sender when its cast can't continue (TV left, another PC took over, ...). */
-  | { type: 'webrtc:ended'; receiverId: string; reason: string }
+  /** Sent to a sender when its cast can't continue (TV left, another PC took over, ...). `tvOffline`: worth retrying. */
+  | { type: 'webrtc:ended'; receiverId: string; reason: string; tvOffline?: boolean }
+  /** Sent to a sender when its TV is back but lost the video (its page restarted): offer again. */
+  | { type: 'webrtc:resend'; receiverId: string }
   | { type: 'tv:stats'; from: string; stats: TvStatsReport }
   | { type: 'tv:decode-stalled'; from: string; codec: string | null; stats: TvStatsReport };

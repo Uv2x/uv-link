@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Tv, Minimize2, Wifi, WifiOff, Volume2, Pencil, Check, X } from 'lucide-react';
+import { Volume2, Pencil, Check, X } from 'lucide-react';
 import type { ServerMessage } from '../shared/protocol';
 import { SignalingClient } from '../utils/signalingClient';
 import { browserLabel, createTvStatsSampler } from '../utils/rtcStats';
 import { createDecodeWatchdog } from '../utils/decodeWatchdog';
-import { addOrQueueIceCandidate, flushQueuedIceCandidates, tuneReceiverForLowLatency } from '../utils/peer';
+import { addOrQueueIceCandidate, flushQueuedIceCandidates, tuneReceiverForLowLatency, withStereoOpus } from '../utils/peer';
 
 const TV_ID_KEY = 'uvlink.tvId';
 const TV_NAME_KEY = 'uvlink.tvName';
 const HUD_HIDE_MS = 4000;
+/** A waiting TV dims after this long, and its text keeps moving a little, so nothing burns in. */
+const REST_AFTER_MS = 3 * 60_000;
+const DRIFT_EVERY_MS = 60_000;
+const DRIFT = [[0, 0], [6, -5], [-6, -5], [-6, 5], [6, 5]] as const;
 
 function readStorage(getStorage: () => Storage, key: string): string | null {
   try {
@@ -37,12 +41,17 @@ export function describeDevice(userAgent: string = navigator.userAgent): string 
   return 'Browser';
 }
 
-/** Per-tab id: survives reloads (so the PC keeps it selected) but differs between tabs. */
-function getOrCreateTvId(): string {
-  const existing = readStorage(() => sessionStorage, TV_ID_KEY);
+/**
+ * Survives reloads, so the PC keeps this TV selected and can resume its cast. In a browser it's per
+ * tab (two tabs are two TVs); the TV app has a single page, so there it survives restarts too.
+ */
+function getOrCreateTvId(inTvApp: boolean): string {
+  const storage = () => (inTvApp ? localStorage : sessionStorage);
+  const existing = readStorage(storage, TV_ID_KEY);
   if (existing) return existing;
-  const id = `tv-${Math.random().toString(36).slice(2, 10)}`;
-  writeStorage(() => sessionStorage, TV_ID_KEY, id);
+  // Whoever knows a TV's id can take its place, so it must not be guessable.
+  const id = `tv-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+  writeStorage(storage, TV_ID_KEY, id);
   return id;
 }
 
@@ -59,14 +68,15 @@ interface TvSession {
 type TvPhase = 'waiting' | 'connecting' | 'playing';
 
 interface TvReceiverScreenProps {
-  onExit: () => void;
+  /** Back to the PC's cast page; null on devices that can only be a TV. */
+  onExit: (() => void) | null;
 }
 
 export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) => {
   // The Android TV app opens /?mode=tv&app=android&device=Android%20TV&name=<TV model>.
   const [query] = useState(() => new URLSearchParams(window.location.search));
   const inTvApp = query.get('app') === 'android';
-  const [tvId] = useState(getOrCreateTvId);
+  const [tvId] = useState(() => getOrCreateTvId(inTvApp));
   const [device] = useState(() => query.get('device')?.slice(0, 40) || describeDevice());
   // The Android TV app passes its display's highest refresh rate (e.g. hz=120); browsers can't tell.
   const [maxFps] = useState(() => {
@@ -84,6 +94,10 @@ export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) =>
   const [notice, setNotice] = useState('');
   const [needsSoundPress, setNeedsSoundPress] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
+  /** Bumped by any key press, click or mouse move, to wake a dimmed screen. */
+  const [activity, setActivity] = useState(0);
+  const [resting, setResting] = useState(false);
+  const [drift, setDrift] = useState(0);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(name);
   const [liveInfo, setLiveInfo] = useState<{ fps: number | null; width: number | null; height: number | null } | null>(null);
@@ -179,9 +193,16 @@ export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) =>
         await pc.setRemoteDescription({ type: 'offer', sdp });
         await flushQueuedIceCandidates(pc, session.pendingIce);
         const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
+        let answerSdp = withStereoOpus(answer.sdp ?? '');
+        try {
+          await pc.setLocalDescription({ type: 'answer', sdp: answerSdp });
+        } catch {
+          // A browser that doesn't accept the change: mono sound is better than no cast.
+          answerSdp = answer.sdp ?? '';
+          await pc.setLocalDescription(answer);
+        }
         if (sessionRef.current !== session) return;
-        client.send({ type: 'webrtc:answer', to: senderId, sdp: answer.sdp ?? '' });
+        client.send({ type: 'webrtc:answer', to: senderId, sdp: answerSdp });
       } catch (err) {
         if (sessionRef.current === session) {
           endSession(`Could not start the stream: ${err instanceof Error ? err.message : String(err)}`);
@@ -280,7 +301,8 @@ export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) =>
       tvId,
       name: nameRef.current,
       device,
-      maxFps
+      maxFps,
+      castFrom: sessionRef.current?.senderId ?? null
     }));
     clientRef.current = client;
 
@@ -311,6 +333,7 @@ export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) =>
   // Show the HUD on any activity; hide it again while video is playing.
   const pokeHud = useCallback(() => {
     setHudVisible(true);
+    setActivity((n) => n + 1);
     if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
     hideTimerRef.current = window.setTimeout(() => setHudVisible(false), HUD_HIDE_MS);
   }, []);
@@ -319,6 +342,19 @@ export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) =>
     if (phase === 'playing') pokeHud();
     else setHudVisible(true);
   }, [phase, pokeHud]);
+
+  useEffect(() => {
+    setResting(false);
+    if (phase !== 'waiting') return;
+    const rest = window.setTimeout(() => setResting(true), REST_AFTER_MS);
+    return () => window.clearTimeout(rest);
+  }, [phase, activity]);
+
+  useEffect(() => {
+    if (phase !== 'waiting') return;
+    const move = window.setInterval(() => setDrift((n) => (n + 1) % DRIFT.length), DRIFT_EVERY_MS);
+    return () => window.clearInterval(move);
+  }, [phase]);
 
   // The Android TV app can show an iPhone (AirPlay) next to the cast; tell it when a cast is on screen.
   useEffect(() => {
@@ -379,16 +415,18 @@ export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) =>
   };
 
   const exit = () => {
+    clientRef.current?.send({ type: 'tv:bye' });
     teardown();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    onExit();
+    onExit?.();
   };
 
   const showHud = hudVisible || phase !== 'playing';
+  const [driftX, driftY] = DRIFT[drift];
 
   return (
     <div
-      className={`fixed inset-0 bg-black text-slate-100 overflow-hidden select-none ${showHud ? '' : 'cursor-none'}`}
+      className={`fixed inset-0 bg-black text-fg overflow-hidden select-none ${showHud ? '' : 'cursor-none'}`}
       onMouseMove={pokeHud}
       onClick={handleViewerGesture}
       data-testid="tv-receiver-screen"
@@ -400,139 +438,123 @@ export const TvReceiverScreen: React.FC<TvReceiverScreenProps> = ({ onExit }) =>
         className={`absolute inset-0 w-full h-full object-contain bg-black ${phase === 'playing' ? '' : 'invisible'}`}
       />
 
-      {/* Top bar */}
-      <div
-        className={`absolute inset-x-0 top-0 flex items-center justify-between gap-4 px-6 py-4 bg-gradient-to-b from-black/80 to-transparent transition-opacity duration-300 ${
-          showHud ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <Tv className="w-5 h-5 text-emerald-400 shrink-0" />
-          <span className="text-base font-semibold font-display text-white truncate">{name}</span>
-          <span
-            data-testid="tv-server-status"
-            className={`text-xs font-mono flex items-center gap-1.5 whitespace-nowrap ${
-              serverConnected ? 'text-emerald-400' : 'text-amber-400'
-            }`}
-          >
-            {serverConnected ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-            {serverConnected ? 'Visible to PCs on this network' : 'Connecting to Uv Link…'}
-          </span>
-        </div>
-        <div className="flex items-center gap-3 shrink-0">
-          {phase === 'playing' && liveInfo?.width && (
-            <span className="text-xs font-mono text-slate-300 tabular-nums" data-testid="tv-live-info">
-              {liveInfo.width}x{liveInfo.height} @ {liveInfo.fps ?? '—'}fps
+      {/* While playing: the TV's name and what it shows, for a few seconds after any key */}
+      {phase === 'playing' && (
+        <div
+          className={`absolute inset-x-0 top-0 flex items-center gap-4 px-[4vw] pt-[4vh] pb-12 bg-gradient-to-b from-black/85 to-transparent transition-opacity duration-300 ${
+            showHud ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <span className="w-2.5 h-2.5 rounded-full bg-live shrink-0" />
+          <span className="text-xl font-semibold font-display truncate">{name}</span>
+          {liveInfo?.width && (
+            <span className="text-base text-muted tabular-nums whitespace-nowrap" data-testid="tv-live-info">
+              {liveInfo.width}×{liveInfo.height}, {liveInfo.fps ?? '–'} fps
             </span>
           )}
-          {!inTvApp && (
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation();
-                exit();
-              }}
-              className="px-3.5 py-1.5 text-xs font-medium bg-slate-900/90 hover:bg-slate-800 text-slate-200 rounded-md flex items-center gap-1.5"
-            >
-              <Minimize2 className="w-3.5 h-3.5" />
-              Exit TV Mode
-            </button>
-          )}
         </div>
-      </div>
+      )}
 
-      {/* Waiting / connecting screen */}
+      {onExit && showHud && (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            exit();
+          }}
+          className="absolute right-[4vw] top-[4vh] z-10 rounded-lg bg-raised hover:bg-line px-4 py-2 text-sm font-semibold"
+        >
+          Exit TV mode
+        </button>
+      )}
+
+      {/* Waiting for a cast. Sized to read from the sofa. */}
       {phase !== 'playing' && (
-        <div className="absolute inset-0 flex items-center justify-center p-8">
-          <div className="max-w-xl w-full text-center space-y-5">
-            <Tv className="w-16 h-16 text-sky-400 mx-auto" />
+        <div
+          className={`absolute inset-0 flex flex-col justify-end px-[8vw] pb-[12vh] transition-opacity duration-1000 ${resting ? 'opacity-30' : ''}`}
+          style={{ transform: `translate(${driftX}px, ${driftY}px)` }}
+        >
+          <p
+            className={`flex items-center gap-3 text-[clamp(1.125rem,2.2vw,2.25rem)] ${serverConnected ? 'text-fg' : 'text-warn'}`}
+            data-testid="tv-phase"
+          >
+            <span
+              className={`w-[0.6em] h-[0.6em] rounded-full shrink-0 ${
+                !serverConnected ? 'bg-warn' : phase === 'connecting' ? 'bg-accent' : 'bg-live'
+              }`}
+            />
+            {!serverConnected ? 'Looking for the PC…' : phase === 'connecting' ? 'A PC is connecting…' : 'Ready to cast'}
+          </p>
 
-            {editingName ? (
-              <form
-                className="flex items-center justify-center gap-2"
-                onClick={(event) => event.stopPropagation()}
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  saveName();
-                }}
+          {editingName ? (
+            <form
+              className="flex items-center gap-3 my-[2vh]"
+              onClick={(event) => event.stopPropagation()}
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveName();
+              }}
+            >
+              <input
+                aria-label="TV name"
+                autoFocus
+                value={draftName}
+                maxLength={60}
+                onChange={(event) => setDraftName(event.target.value)}
+                className="bg-surface border border-line rounded-xl px-5 py-3 text-3xl font-semibold w-[min(36rem,70vw)]"
+              />
+              <button type="submit" aria-label="Save name" className="p-4 rounded-xl bg-accent text-ink">
+                <Check className="w-6 h-6" />
+              </button>
+              <button
+                type="button"
+                aria-label="Cancel renaming"
+                onClick={() => setEditingName(false)}
+                className="p-4 rounded-xl bg-raised hover:bg-line"
               >
-                <label htmlFor="tv-name-input" className="sr-only">
-                  TV name
-                </label>
-                <input
-                  id="tv-name-input"
-                  autoFocus
-                  value={draftName}
-                  maxLength={60}
-                  onChange={(event) => setDraftName(event.target.value)}
-                  className="bg-slate-950 border border-slate-700 rounded-md px-3 py-2 text-lg text-white w-72 focus:outline-none focus:border-sky-500"
-                />
-                <button type="submit" aria-label="Save name" className="p-2 rounded-md bg-sky-500 text-slate-950 hover:bg-sky-400">
-                  <Check className="w-5 h-5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Cancel renaming"
-                  onClick={() => setEditingName(false)}
-                  className="p-2 rounded-md bg-slate-800 text-slate-200 hover:bg-slate-700"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </form>
-            ) : (
-              <div className="flex items-center justify-center gap-2">
-                <h1 className="text-3xl font-bold text-white">{name}</h1>
-                <button
-                  type="button"
-                  aria-label="Rename this TV"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    setDraftName(name);
-                    setEditingName(true);
-                  }}
-                  className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800"
-                >
-                  <Pencil className="w-4 h-4" />
-                </button>
-              </div>
-            )}
-
-            <p className="text-lg text-slate-300" data-testid="tv-phase">
-              {!serverConnected
-                ? 'Connecting to the Uv Link server…'
-                : phase === 'connecting'
-                  ? 'A PC is connecting…'
-                  : 'Ready. Waiting for a PC to cast.'}
-            </p>
-
-            {notice && <p className="text-sm text-amber-300">{notice}</p>}
-
-            <div className="p-4 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-300 leading-relaxed">
-              On your PC, open the <strong className="text-white">Uv Link</strong> app (or{' '}
-              <code className="text-sky-300">http://localhost:3000</code>), pick{' '}
-              <strong className="text-white">{name}</strong> and press{' '}
-              <strong className="text-white">Cast Screen to TV</strong>.
+                <X className="w-6 h-6" />
+              </button>
+            </form>
+          ) : (
+            <div className="flex items-center gap-[1.5vw] my-[1.5vh]">
+              <h1 className="text-[clamp(2.5rem,7vw,7.5rem)] leading-[1.08] font-bold min-w-0 break-words">{name}</h1>
+              <button
+                type="button"
+                aria-label="Rename this TV"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setDraftName(name);
+                  setEditingName(true);
+                }}
+                className="p-3 rounded-xl text-muted hover:text-fg hover:bg-raised shrink-0"
+              >
+                <Pencil className="w-[clamp(1.25rem,2vw,2rem)] h-[clamp(1.25rem,2vw,2rem)]" />
+              </button>
             </div>
-          </div>
+          )}
+
+          <p className={`text-[clamp(1.125rem,2.2vw,2.25rem)] max-w-[34em] ${notice ? 'text-warn' : 'text-muted'}`}>
+            {notice || 'On your PC, open Uv Link and choose this TV.'}
+          </p>
         </div>
       )}
 
       {/* Status while playing, e.g. "switching to another format" */}
       {phase === 'playing' && notice && (
-        <div className="absolute inset-x-0 top-16 flex justify-center pointer-events-none">
-          <div className="px-5 py-3 rounded-lg bg-black/80 border border-slate-700 text-sm text-amber-200" data-testid="tv-notice">
+        <div className="absolute inset-x-0 top-[14vh] flex justify-center pointer-events-none">
+          <p className="px-6 py-3 rounded-xl bg-black/85 text-lg text-warn" data-testid="tv-notice">
             {notice}
-          </div>
+          </p>
         </div>
       )}
 
       {/* Sound prompt (browsers block autoplay with sound until the viewer interacts) */}
       {phase === 'playing' && needsSoundPress && (
-        <div className="absolute inset-x-0 bottom-8 flex justify-center pointer-events-none">
-          <div className="px-5 py-3 rounded-full bg-black/80 border border-slate-700 text-sm text-white flex items-center gap-2">
-            <Volume2 className="w-4 h-4 text-sky-400" />
+        <div className="absolute inset-x-0 bottom-[8vh] flex justify-center pointer-events-none">
+          <p className="px-6 py-3 rounded-xl bg-black/85 text-lg flex items-center gap-3">
+            <Volume2 className="w-6 h-6 text-accent" />
             Press OK or click to turn on sound
-          </div>
+          </p>
         </div>
       )}
     </div>
